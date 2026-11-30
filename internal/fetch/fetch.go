@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jm2/carryout/internal/checksum"
 	"github.com/jm2/carryout/internal/sniff"
 	"github.com/jm2/carryout/internal/state"
 	"github.com/jm2/carryout/internal/takeout"
@@ -777,6 +778,16 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		}
 	}
 
+	// X-Goog-Hash describes the whole object. A resume keeps the digests
+	// recorded from the full response that produced the partial file.
+	var sums checksum.Sums
+	f.update(func() {
+		if got := checksum.FromHeader(resp.Header); !got.IsZero() && (!resuming || p.Hashes.IsZero()) {
+			p.Hashes = got
+		}
+		sums = p.Hashes
+	})
+
 	kind := ""
 	if !resuming {
 		head, perr := br.Peek(512)
@@ -818,16 +829,25 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		}
 	}()
 
-	// Inline verification: for a fresh gzip body, decompress alongside the
-	// write so a clean download is fully verified with zero extra disk reads.
-	// Quick mode skips it unless the length is unknown (then it's the only
-	// truncation detector we have).
+	// Inline verification, so a clean download is fully verified with zero
+	// extra disk reads. Google's hashes cover the exact bytes of any file and
+	// are cheap, so they're checked in every mode. Without them, a fresh gzip
+	// body is decompressed alongside the write; quick mode skips that unless
+	// the length is unknown (then it's the only truncation detector we have).
+	var hasher *checksum.Hasher
 	var verifier *sniff.StreamVerifier
-	if kind == "gzip" && (f.opt.FullVerify || expected <= 0) {
+	switch {
+	case resuming:
+	case !sums.IsZero():
+		hasher = checksum.NewHasher(sums)
+	case kind == "gzip" && (f.opt.FullVerify || expected <= 0):
 		verifier = sniff.NewGzipStreamVerifier()
 	}
 	var dst io.Writer = file
-	if verifier != nil {
+	switch {
+	case hasher != nil:
+		dst = io.MultiWriter(file, hasher)
+	case verifier != nil:
 		dst = io.MultiWriter(file, verifier)
 	}
 
@@ -891,23 +911,26 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		return &fatalError{msg: fmt.Sprintf("part %03d: downloaded %s but expected %s — refusing to trust it", p.Num, HumanBytes(size), HumanBytes(expected))}
 	}
 
-	inlineOK := false
-	if verifier != nil {
-		if verr := verifier.Finish(); verr != nil {
-			// The bytes are what Google sent; keep them for inspection but
-			// record the part as corrupt.
-			_ = os.Remove(final)
-			_ = os.Rename(partPath, final)
-			f.update(func() {
-				p.ActualSize = size
-				p.Status = state.Corrupt
-				p.LastError = "inline verification failed: " + verr.Error()
-			})
-			f.logf("part %03d: VERIFICATION FAILED during download: %v — file kept at %s; requeue with `carryout get -redo %d`", p.Num, verr, final, p.Num)
-			return nil
-		}
-		inlineOK = true
+	var verr error
+	switch {
+	case hasher != nil:
+		verr = hasher.Verify()
+	case verifier != nil:
+		verr = verifier.Finish()
 	}
+	if verr != nil {
+		// Keep the bytes for inspection but record the part as corrupt.
+		_ = os.Remove(final)
+		_ = os.Rename(partPath, final)
+		f.update(func() {
+			p.ActualSize = size
+			p.Status = state.Corrupt
+			p.LastError = "inline verification failed: " + verr.Error()
+		})
+		f.logf("part %03d: VERIFICATION FAILED during download: %v — file kept at %s; requeue with `carryout get -redo %d`", p.Num, verr, final, p.Num)
+		return nil
+	}
+	inlineOK := hasher != nil || verifier != nil
 
 	// A resumed download stitched two transfers together; never trust it on
 	// size alone, even in quick mode.
@@ -1000,7 +1023,11 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	path := filepath.Join(dir, p.Filename)
 	logf("part %03d: verifying %s (%s)…", p.Num, p.Filename, HumanBytes(p.ActualSize))
 	start := time.Now()
-	if err := sniff.VerifyFile(ctx, path); err != nil {
+	verify := sniff.VerifyFile
+	if !p.Hashes.IsZero() {
+		verify = func(ctx context.Context, path string) error { return checksum.VerifyFile(ctx, path, p.Hashes) }
+	}
+	if err := verify(ctx, path); err != nil {
 		if ctx.Err() != nil {
 			logf("part %03d: verification interrupted — `carryout verify` will finish it", p.Num)
 			return false

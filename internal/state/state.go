@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jm2/carryout/internal/checksum"
 )
 
 const (
@@ -59,6 +61,8 @@ type Part struct {
 	Status       PartStatus `json:"status"`
 	ExpectedSize int64      `json:"expected_size,omitempty"`
 	ActualSize   int64      `json:"actual_size,omitempty"`
+	// Hashes are the digests Google sent in X-Goog-Hash for this file.
+	Hashes checksum.Sums `json:"hashes,omitzero"`
 	// Attempts counts downloads Google actually started serving — the number
 	// that plausibly counts against Takeout's per-part download limit. It is
 	// seeded at init from the page's "Number of times already downloaded".

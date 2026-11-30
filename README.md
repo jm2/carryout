@@ -24,10 +24,12 @@ problem. carryout automates the pickup:
   download cap, expired link) the part is flagged instead of looping. HTTP 429
   honors `Retry-After`. Transfers already streaming when something fails are
   left to finish; those bytes count.
-- **Verifies everything, mostly for free.** Fresh downloads are decompressed
-  and CRC-checked *inline* while they stream, so a clean part is fully
-  verified (the `gzip -t` equivalent) with zero extra disk reads. Resumed,
-  adopted, or unknown-length parts get a full verification pass afterwards.
+- **Verifies everything, mostly for free.** Google sends each file's CRC32C
+  (and an MD5, when it has one) in `X-Goog-Hash`; carryout hashes fresh
+  downloads *inline* while they stream, so a clean part is checked against
+  Google's copy with zero extra disk reads. Resumed parts are re-hashed from disk
+  afterwards. Without those hashes, it falls back to archive checks
+  (decompressing gzip and CRC-checking zip entries, like `gzip -t`).
 - **Resumes anything.** Interrupted parts resume with validated Range
   requests; a byte-complete `.part` left by a crash is finalized without
   spending another download; re-running `carryout get` is always safe.
@@ -181,7 +183,7 @@ list. The non-obvious ones:
 | `init -parts N` | Skip the file list for simple single-sequence exports only; grouped exports are refused. |
 | `init -force -reuse-capture` | Re-register (e.g. with a corrected file list) reusing the captured URL, headers, and cookies already in the directory — no new browser capture needed. Files already on disk are adopted and re-verified, not re-downloaded. |
 | `get -plain` | Classic timestamped log lines instead of the live progress display (automatic when stdout isn't a terminal). |
-| `get -verify quick` | Skip full decompression checks on clean known-length downloads (magic bytes + size only). Resumed, adopted, and unknown-length parts are always fully verified regardless. |
+| `get -verify quick` | When Google sends no hashes, skip full decompression checks on clean known-length downloads (magic bytes + size only). Google's hashes are always checked, and resumed, adopted, and unknown-length parts are always fully verified regardless. |
 | `get -workers / -max-tries / -stall-timeout / -retry-delay` | Tuning; the defaults (3 / 2 / 2m / 30s) are deliberately conservative. |
 | `get -redo N` | Reset a corrupt/failed part and re-download it (deletes its file; spends a download attempt). |
 | `status -v` | Include completed parts in the table. |
