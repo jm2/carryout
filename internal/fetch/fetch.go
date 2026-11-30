@@ -337,9 +337,16 @@ func (f *Fetcher) plan(dry bool) (download, verify []*state.Part, notes []string
 				notes = append(notes, fmt.Sprintf("part %03d failed verification earlier — re-download costs an attempt, requeue explicitly with `carryout get -redo %d`", p.Num, p.Num))
 			case state.Pending, state.Attention:
 				if fi, err := os.Stat(final); err == nil {
-					kind, kerr := sniff.FileKind(final)
-					sizeOK := p.ExpectedSize == 0 || fi.Size() == p.ExpectedSize
-					if kerr == nil && kind != "" && sizeOK {
+					var looksComplete bool
+					if p.Unarchived {
+						// no magic bytes to check, so only a known, matching size will do
+						looksComplete = p.ExpectedSize > 0 && fi.Size() == p.ExpectedSize
+					} else {
+						kind, kerr := sniff.FileKind(final)
+						sizeOK := p.ExpectedSize == 0 || fi.Size() == p.ExpectedSize
+						looksComplete = kerr == nil && kind != "" && sizeOK
+					}
+					if looksComplete {
 						// Adopt a complete-looking stray file (e.g. a part the
 						// browser already downloaded) — but never trust it
 						// without full verification.
@@ -800,7 +807,7 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 			return f.classifyHTMLPage(p, final, body)
 		}
 		kind = sniff.Kind(head)
-		if kind == "" {
+		if kind == "" && !p.Unarchived {
 			if perr != nil {
 				return &retryableError{fmt.Errorf("connection dropped mid-header (%v)", perr)}
 			}
@@ -840,7 +847,7 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 	case resuming:
 	case !sums.IsZero():
 		hasher = checksum.NewHasher(sums)
-	case kind == "gzip" && (f.opt.FullVerify || expected <= 0):
+	case kind == "gzip" && !p.Unarchived && (f.opt.FullVerify || expected <= 0):
 		verifier = sniff.NewGzipStreamVerifier()
 	}
 	var dst io.Writer = file
@@ -944,9 +951,11 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 func (f *Fetcher) finalizePart(p *state.Part, partPath, final string, size, expected int64, inlineVerified, requireVerify bool) error {
 	// Quick check on the assembled file (catches a garbage head from an
 	// earlier interrupted attempt that we then resumed on top of).
-	if kind, kerr := sniff.FileKind(partPath); kerr != nil || kind == "" {
-		_ = os.Remove(partPath)
-		return &retryableError{errors.New("assembled file is not a valid archive; discarded it to restart cleanly")}
+	if !p.Unarchived {
+		if kind, kerr := sniff.FileKind(partPath); kerr != nil || kind == "" {
+			_ = os.Remove(partPath)
+			return &retryableError{errors.New("assembled file is not a valid archive; discarded it to restart cleanly")}
+		}
 	}
 
 	// Windows can't always rename over an existing file; clear leftovers.
@@ -1024,8 +1033,11 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	logf("part %03d: verifying %s (%s)…", p.Num, p.Filename, HumanBytes(p.ActualSize))
 	start := time.Now()
 	verify := sniff.VerifyFile
-	if !p.Hashes.IsZero() {
+	switch {
+	case !p.Hashes.IsZero():
 		verify = func(ctx context.Context, path string) error { return checksum.VerifyFile(ctx, path, p.Hashes) }
+	case p.Unarchived:
+		verify = func(_ context.Context, path string) error { return verifySize(path, p.ExpectedSize) }
 	}
 	if err := verify(ctx, path); err != nil {
 		if ctx.Err() != nil {
@@ -1052,6 +1064,20 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	})
 	logf("part %03d: verified OK in %s", p.Num, time.Since(start).Round(time.Second))
 	return true
+}
+
+// verifySize is the fallback for a file Takeout serves unarchived when no
+// X-Goog-Hash was recorded for it: a matching length is the most that can be
+// confirmed. An unknown expected size can't be checked at all.
+func verifySize(path string, expected int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if expected > 0 && fi.Size() != expected {
+		return fmt.Errorf("size is %s but Google announced %s", HumanBytes(fi.Size()), HumanBytes(expected))
+	}
+	return nil
 }
 
 func update(st *state.State, logf func(string, ...any), fn func()) {

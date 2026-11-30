@@ -215,7 +215,7 @@ Designed so the answer to "will this endanger my Google account?" is no:
 |---|---|
 | `carryout.json` | State and audit trail: per-part status, expected vs. actual sizes, serve counts. No secrets. Previous version kept as `.bak`. |
 | `cookies.txt` | Your session cookie header, mode 0600 (on Windows, restrict the directory yourself). Delete it when the pickup is done. |
-| `takeout-…-NNN.tgz` | The archives. `.part` while downloading, renamed when complete. |
+| `takeout-…-NNN.tgz` | The archives, plus any files Takeout serves unarchived under their own names. `.part` while downloading, renamed when complete. |
 | `*.error.html` | Saved copy of any unexpected HTML page Google returns, for diagnosis. |
 | `carryout.lock` | Guards against two carryouts in one directory. |
 

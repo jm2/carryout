@@ -233,7 +233,7 @@ takeout-download…usercontent.google.com), then press Enter on a blank line:`)
 		if !takeout.ValidFilename(e.Filename) {
 			return fmt.Errorf("unsafe filename in inventory: %q", e.Filename)
 		}
-		p := &state.Part{Num: i + 1, Filename: e.Filename, Index: e.Index, Status: state.Pending}
+		p := &state.Part{Num: i + 1, Filename: e.Filename, Index: e.Index, Unarchived: e.Unarchived, Status: state.Pending}
 		if e.Downloaded > 0 {
 			p.Attempts = e.Downloaded
 			seeded++

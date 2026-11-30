@@ -57,7 +57,10 @@ type Part struct {
 	Filename string `json:"filename"`
 	// Index is the part's i= query value from the export inventory; -1 when
 	// the captured URL had no index parameter.
-	Index        int        `json:"index"`
+	Index int `json:"index"`
+	// Unarchived marks a file Takeout serves as-is rather than as one of its
+	// archives; without Google's hashes it can only be checked by size.
+	Unarchived   bool       `json:"unarchived,omitempty"`
 	Status       PartStatus `json:"status"`
 	ExpectedSize int64      `json:"expected_size,omitempty"`
 	ActualSize   int64      `json:"actual_size,omitempty"`
