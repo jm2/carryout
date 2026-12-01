@@ -25,6 +25,7 @@ jobs:
       build_ref: ${{ steps.source.outputs.build_ref }}
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      go_version: ${{ steps.go.outputs.version }}
     steps:
       - name: Validate requested tag
         id: release
@@ -61,6 +62,22 @@ jobs:
         run: |
           echo "build_ref=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
+      # One Go for the whole release, the newest stable one, resolved once: the
+      # binaries carry the standard library they are built with. The archives
+      # and .debs build with it; the .rpm and the Arch package with their
+      # distribution's Go only when that is at least as new (v0.2.1's .rpm got
+      # Fedora's go1.26.10, without go1.26.11's fixes).
+      - name: Resolve the newest Go
+        id: go
+        run: |
+          set -euo pipefail
+          go_version="$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r '.[] | select(.stable) | .version' | sort -V | tail -n 1)"
+          if [[ ! "${go_version}" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Unexpected newest Go from go.dev: '${go_version}'" >&2
+            exit 1
+          fi
+          echo "version=${go_version#go}" >> "${GITHUB_OUTPUT}"
+
   # ── Build all six platform archives and the .debs from the resolved SHA ──
   build:
     name: Build release archives and .deb
@@ -76,8 +93,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: stable
-          check-latest: true
+          go-version: ${{ needs.prepare.outputs.go_version }}
           cache: false
 
       # A dispatch build can target any historical tag, so gate the build on
@@ -188,9 +204,18 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          GO_VERSION: ${{ needs.prepare.outputs.go_version }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          # Fedora's Go when it is at least the release's, else the release's
+          # (the spec keeps a GOTOOLCHAIN it is given, and fetches that Go).
+          local_go="$(go env GOVERSION)"
+          local_go="${local_go#go}"
+          local_go="${local_go%%[- ]*}"
+          if [[ "$(printf '%s\n%s\n' "${local_go}" "${GO_VERSION}" | sort -V | head -n 1)" != "${GO_VERSION}" ]]; then
+            export GOTOOLCHAIN="go${GO_VERSION}"
+          fi
           # RPM sorts "~" before anything, so 1.0.0~rc.1 precedes 1.0.0.
           rpmver="${VERSION//-/\~}"
           top="${PWD}/rpmbuild"
@@ -209,6 +234,7 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          GO_VERSION: ${{ needs.prepare.outputs.go_version }}
         run: |
           set -euo pipefail
           dnf install -y "./out/carryout-${ARCH}.rpm"
@@ -216,6 +242,12 @@ jobs:
           echo "${got}"
           [[ "${got}" == "carryout ${VERSION}" ]]
           carryout help >/dev/null
+          # Built with at least the release's Go.
+          built="$(go version /usr/bin/carryout)"
+          echo "${built}"
+          built="${built##*: go}"
+          built="${built%%[- ]*}"
+          [[ "$(printf '%s\n%s\n' "${built}" "${GO_VERSION}" | sort -V | head -n 1)" == "${GO_VERSION}" ]]
 
       - name: Upload the .rpm
         uses: actions/upload-artifact@v7
@@ -245,14 +277,24 @@ jobs:
       - name: Build the package
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          GO_VERSION: ${{ needs.prepare.outputs.go_version }}
         run: |
           set -euo pipefail
+          # Arch's Go when it is at least the release's, else the release's
+          # (the PKGBUILD keeps a GOTOOLCHAIN it is given, and fetches that Go).
+          toolchain=auto
+          local_go="$(go env GOVERSION)"
+          local_go="${local_go#go}"
+          local_go="${local_go%%[- ]*}"
+          if [[ "$(printf '%s\n%s\n' "${local_go}" "${GO_VERSION}" | sort -V | head -n 1)" != "${GO_VERSION}" ]]; then
+            toolchain="go${GO_VERSION}"
+          fi
           # makepkg refuses to run as root.
           useradd -m builder
           cp -r . /home/builder/carryout
           cp build-aux/arch/PKGBUILD /home/builder/carryout/PKGBUILD
           chown -R builder:builder /home/builder/carryout
-          su builder -c "cd /home/builder/carryout && CARRYOUT_VERSION='${TAG}' makepkg -f --noconfirm"
+          su builder -c "cd /home/builder/carryout && GOTOOLCHAIN='${toolchain}' CARRYOUT_VERSION='${TAG}' makepkg -f --noconfirm"
           pkg="$(su builder -c "cd /home/builder/carryout && CARRYOUT_VERSION='${TAG}' makepkg --packagelist")"
           if [[ -z "${pkg}" || "${pkg}" == *$'\n'* || ! -f "${pkg}" ]]; then
             echo "Expected exactly one built package; makepkg lists: ${pkg}" >&2
@@ -265,6 +307,7 @@ jobs:
       - name: Install and check the package
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          GO_VERSION: ${{ needs.prepare.outputs.go_version }}
         run: |
           set -euo pipefail
           pacman -U --noconfirm out/carryout-x86_64.pkg.tar.zst
@@ -272,6 +315,12 @@ jobs:
           echo "${got}"
           [[ "${got}" == "carryout ${VERSION}" ]]
           carryout help >/dev/null
+          # Built with at least the release's Go.
+          built="$(go version /usr/bin/carryout)"
+          echo "${built}"
+          built="${built##*: go}"
+          built="${built%%[- ]*}"
+          [[ "$(printf '%s\n%s\n' "${built}" "${GO_VERSION}" | sort -V | head -n 1)" == "${GO_VERSION}" ]]
 
       - name: Upload the package
         uses: actions/upload-artifact@v7

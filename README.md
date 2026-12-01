@@ -59,6 +59,12 @@ files. For macOS, Windows, and other Linux systems, the release's
 `carryout_<version>_<os>_<arch>` archives hold the bare binary, and
 `SHA256SUMS.txt` covers every asset.
 
+carryout uses only the Go standard library, so its exposure is the Go it is
+built with: a release builds every package with the newest Go. govulncheck
+scans `main` on every push and daily, and daily the binaries in the latest
+release's packages (`.github/workflows/govulncheck.yml`); a vulnerability in
+the release opens an issue until a release fixes it.
+
 From a checkout:
 
 ```sh
