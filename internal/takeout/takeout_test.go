@@ -90,18 +90,118 @@ func TestValidFilenameRejectsTraversal(t *testing.T) {
 		"a/b-001.tgz",
 		"x:alt-001.tgz",
 		".hidden-001.tgz",
-		"x-001.exe",
+		"..",
+		"name with space-001.iso",
+		"",
+		strings.Repeat("a", 256),
 	}
 	for _, name := range bad {
 		if ValidFilename(name) {
 			t.Errorf("ValidFilename(%q) = true, want false", name)
 		}
 	}
-	good := []string{"takeout-20260818T182058Z-3-001.tgz", "takeout-20260818T182058Z-001.zip", "x-001.tar.gz"}
+	good := []string{
+		"takeout-20260818T182058Z-3-001.tgz",
+		"takeout-20260818T182058Z-001.zip",
+		"x-001.tar.gz",
+		"codex-forza.horizon.3-010.iso",
+		"E5D59A6AA6DCA41E-00-00-001.mrimg",
+	}
 	for _, name := range good {
 		if !ValidFilename(name) {
 			t.Errorf("ValidFilename(%q) = false, want true", name)
 		}
+	}
+}
+
+func TestIsArchiveName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"takeout-20260818T182058Z-3-001.tgz": true,
+		"x-001.zip":                          true,
+		"codex-forza.horizon.3-010.iso":      false,
+		"x-001.exe":                          false,
+		"../x-001.tgz":                       false,
+	} {
+		if got := IsArchiveName(name); got != want {
+			t.Errorf("IsArchiveName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// unarchivedSummary mirrors an export where Takeout serves some large files
+// as-is: they appear in the summary under their own names, and each holds a
+// slot in the i= index.
+const unarchivedSummary = "Downloadable Zips: takeout-20261127T081357Z-10-001.zip (Number of times already downloaded: 0), " +
+	"takeout-20261127T081357Z-10-002.zip (Number of times already downloaded: 1), " +
+	"Forza.Horizon.4.Ultimate.Edition-LOOTBOX-009.zip (Number of times already downloaded: 2), " +
+	"codex-forza.horizon.3-010.iso (Number of times already downloaded: 0), " +
+	"takeout-20261127T081357Z-1-001.zip (Number of times already downloaded: 0), " +
+	"E5D59A6AA6DCA41E-00-00-001.mrimg (Number of times already downloaded: 0), " +
+	"takeout-20261127T081357Z-8-001.zip (Number of times already downloaded: 0)"
+
+func TestParseInventoryKeepsUnarchivedFiles(t *testing.T) {
+	entries, err := ParseInventory(unarchivedSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct {
+		name       string
+		downloaded int
+		unarchived bool
+	}{
+		{"takeout-20261127T081357Z-10-001.zip", 0, false},
+		{"takeout-20261127T081357Z-10-002.zip", 1, false},
+		{"Forza.Horizon.4.Ultimate.Edition-LOOTBOX-009.zip", 2, true},
+		{"codex-forza.horizon.3-010.iso", 0, true},
+		{"takeout-20261127T081357Z-1-001.zip", 0, false},
+		{"E5D59A6AA6DCA41E-00-00-001.mrimg", 0, true},
+		{"takeout-20261127T081357Z-8-001.zip", 0, false},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("parsed %d entries, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i, w := range want {
+		e := entries[i]
+		if e.Filename != w.name || e.Downloaded != w.downloaded || e.Unarchived != w.unarchived {
+			t.Errorf("entries[%d] = %+v, want %+v", i, e, w)
+		}
+	}
+
+	tmpl, err := Derive("https://host.example/download/takeout-20261127T081357Z-10-001.zip?j=x&i=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Calibrate(entries, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	if entries[4].Index != 4 {
+		t.Errorf("-1-001 index = %d, want 4 (after the two unarchived files)", entries[4].Index)
+	}
+
+	if GroupSummaryIsGrouped(entries[2:4]) {
+		t.Error("unarchived files alone counted as a grouped export")
+	}
+	sum := GroupSummary(entries)
+	for _, s := range []string{"7 files in 3 groups", "3 served unarchived", "codex-forza.horizon.3-010.iso"} {
+		if !strings.Contains(sum, s) {
+			t.Errorf("GroupSummary = %q, missing %q", sum, s)
+		}
+	}
+}
+
+func TestParseInventoryRefusesUnusableSummaryEntry(t *testing.T) {
+	text := "Downloadable Zips: takeout-x-1-001.zip (Number of times already downloaded: 0), " +
+		"My Video-002.mp4 (Number of times already downloaded: 0), " +
+		"takeout-x-1-002.zip (Number of times already downloaded: 0)"
+	if _, err := ParseInventory(text); err == nil || !strings.Contains(err.Error(), "misnumber") {
+		t.Fatalf("err = %v, want refusal rather than a silently skipped entry", err)
+	}
+}
+
+func TestParseInventoryDetectsTruncatedUnarchivedEntry(t *testing.T) {
+	cut := unarchivedSummary[:strings.Index(unarchivedSummary, "Forza")+10]
+	if _, err := ParseInventory(cut); err == nil || !strings.Contains(err.Error(), "cut off") {
+		t.Errorf("paste cut inside an unarchived name accepted: err = %v", err)
 	}
 }
 

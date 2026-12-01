@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jm2/carryout/internal/checksum"
 )
 
 const (
@@ -55,10 +57,15 @@ type Part struct {
 	Filename string `json:"filename"`
 	// Index is the part's i= query value from the export inventory; -1 when
 	// the captured URL had no index parameter.
-	Index        int        `json:"index"`
+	Index int `json:"index"`
+	// Unarchived marks a file Takeout serves as-is rather than as one of its
+	// archives; without Google's hashes it can only be checked by size.
+	Unarchived   bool       `json:"unarchived,omitempty"`
 	Status       PartStatus `json:"status"`
 	ExpectedSize int64      `json:"expected_size,omitempty"`
 	ActualSize   int64      `json:"actual_size,omitempty"`
+	// Hashes are the digests Google sent in X-Goog-Hash for this file.
+	Hashes checksum.Sums `json:"hashes,omitzero"`
 	// Attempts counts downloads Google actually started serving — the number
 	// that plausibly counts against Takeout's per-part download limit. It is
 	// seeded at init from the page's "Number of times already downloaded".

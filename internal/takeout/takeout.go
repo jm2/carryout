@@ -30,18 +30,21 @@ Capture the request to takeout-download…usercontent.google.com instead: in Dev
 
 var indexParamRe = regexp.MustCompile(`(^|&)i=\d+`)
 
-// archiveNameRe matches a Takeout archive filename. The character set is
-// deliberately narrow ([A-Za-z0-9._-]) so an inventory or capture can never
-// smuggle a path separator, drive colon, or ".." into an on-disk filename.
+// safeNameRe matches any filename carryout is willing to write. The character
+// set is deliberately narrow ([A-Za-z0-9._-]) so an inventory or capture can
+// never smuggle a path separator, drive colon, or ".." into an on-disk name.
+var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$`)
+
+// archiveNameRe matches a Takeout archive filename.
 var archiveNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:tgz|tar\.gz|zip|tbz|mbox|gz)$`)
 
 // inventoryNameRe finds Takeout filenames inside arbitrary pasted text
-// (export summaries, saved page HTML, plain lists).
+// (saved page HTML, plain lists).
 var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?:tgz|tar\.gz|zip|tbz|mbox)`)
 
-// downloadedCountRe captures Takeout's per-file counter when the paste is the
-// page's export summary ("... (Number of times already downloaded: 3)").
-var downloadedCountRe = regexp.MustCompile(`^[^A-Za-z0-9]{0,10}\(?Number of times already downloaded:\s*(\d+)`)
+// downloadedNoteRe matches the counter the page's export summary puts after
+// every downloadable file ("name (Number of times already downloaded: 3)").
+var downloadedNoteRe = regexp.MustCompile(`\(Number of times already downloaded:\s*(\d+)\)`)
 
 // trailingNumRe splits a single-sequence filename for legacy -parts synthesis.
 var trailingNumRe = regexp.MustCompile(`^(.*-)(\d+)(\.[A-Za-z0-9.]+)$`)
@@ -50,10 +53,17 @@ var trailingNumRe = regexp.MustCompile(`^(.*-)(\d+)(\.[A-Za-z0-9.]+)$`)
 // numeric synthesis would generate URLs that don't exist.
 var multiGroupRe = regexp.MustCompile(`-\d+-\d+\.[A-Za-z0-9.]+$`)
 
-// ValidFilename reports whether name is a plausible Takeout archive filename
-// that is safe to use as an on-disk name.
+// ValidFilename reports whether name is safe to use as an on-disk name. Any
+// extension is allowed: besides its own archives, Takeout serves very large
+// files as-is under their original names (e.g. …-009.iso).
 func ValidFilename(name string) bool {
-	return archiveNameRe.MatchString(name)
+	return safeNameRe.MatchString(name)
+}
+
+// IsArchiveName reports whether name looks like one of Takeout's own archive
+// filenames.
+func IsArchiveName(name string) bool {
+	return ValidFilename(name) && archiveNameRe.MatchString(name)
 }
 
 // Template carries the URL shape of one captured part download.
@@ -82,7 +92,7 @@ func Derive(raw string) (*Template, error) {
 	if u.Host == "takeout.google.com" {
 		return nil, ErrRedirectURL
 	}
-	if !ValidFilename(base) {
+	if !IsArchiveName(base) {
 		return nil, fmt.Errorf("URL path %q doesn't end in a Takeout archive filename like takeout-…-001.tgz", u.Path)
 	}
 
@@ -134,12 +144,11 @@ type Entry struct {
 	Filename   string
 	Index      int // i= value; -1 when unknown
 	Downloaded int // Google's "Number of times already downloaded"; -1 when unknown
+	// Unarchived marks a file Takeout serves as-is under its original name
+	// rather than as one of its takeout-… archives.
+	Unarchived bool
 }
 
-// ParseInventory extracts the ordered file list from text pasted off the
-// Takeout page (the export summary, a saved page, or a plain list of names).
-// Duplicate mentions keep the first occurrence's position; a per-file
-// download counter following the name is captured when present.
 // truncFragRe matches text that ends in an unfinished filename stem — the
 // signature of a cut mid-name. A completed filename would contain a dot and
 // have been consumed by inventoryNameRe already, so a dotless takeout… tail
@@ -148,7 +157,64 @@ var truncFragRe = regexp.MustCompile(`(^|[^A-Za-z0-9])takeout[A-Za-z0-9_-]*$`)
 
 var errTruncatedPaste = errors.New("the paste ends mid-entry — it was almost certainly cut off by your terminal's 4 KiB line limit. Save the summary to a file instead and use -manifest-file (e.g. `wl-paste > manifest.txt` on Wayland, `xclip -o > manifest.txt` on X11, `pbpaste > manifest.txt` on macOS)")
 
+// ParseInventory extracts the ordered file list from text pasted off the
+// Takeout page (the export summary, a saved page, or a plain list of names).
+// Duplicate mentions keep the first occurrence's position.
 func ParseInventory(text string) ([]Entry, error) {
+	if notes := downloadedNoteRe.FindAllStringSubmatchIndex(text, -1); len(notes) > 0 {
+		return parseSummary(text, notes)
+	}
+	return parseNameList(text)
+}
+
+// parseSummary reads the export summary, where every downloadable file —
+// including ones Takeout serves unarchived under arbitrary names — is
+// followed by its download counter. Every file holds a slot in the export's
+// i= index, so an entry that can't be read is an error, never skipped:
+// dropping one would misnumber every part after it.
+func parseSummary(text string, notes [][]int) ([]Entry, error) {
+	var entries []Entry
+	seen := make(map[string]bool)
+	prev := 0
+	for _, m := range notes {
+		gap := text[prev:m[0]]
+		if i := strings.LastIndexAny(gap, ",:\n"); i >= 0 {
+			gap = gap[i+1:]
+		}
+		name := strings.TrimSpace(gap)
+		if !ValidFilename(name) {
+			return nil, fmt.Errorf("the export summary lists %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
+		}
+		prev = m[1]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		count, err := strconv.Atoi(text[m[2]:m[3]])
+		if err != nil {
+			count = -1
+		}
+		entries = append(entries, Entry{
+			Filename:   name,
+			Index:      -1,
+			Downloaded: count,
+			Unarchived: !strings.HasPrefix(name, "takeout-"),
+		})
+	}
+	// Anything left on the last entry's line is a partial entry.
+	rest := text[prev:]
+	if i := strings.IndexByte(rest, '\n'); i >= 0 {
+		rest = rest[:i]
+	}
+	if strings.Trim(rest, " \t\r,") != "" {
+		return nil, errTruncatedPaste
+	}
+	return entries, nil
+}
+
+// parseNameList finds takeout-… archive names in text without per-file
+// counters (a plain list or a saved page).
+func parseNameList(text string) ([]Entry, error) {
 	locs := inventoryNameRe.FindAllStringIndex(text, -1)
 	// A paste cut off by a terminal's line-length limit (Linux TTYs cap a
 	// pasted line at 4 KiB) ends mid-entry: either inside the counter
@@ -175,15 +241,8 @@ func ParseInventory(text string) ([]Entry, error) {
 		if _, dup := seen[name]; dup {
 			continue
 		}
-		e := Entry{Filename: name, Index: -1, Downloaded: -1}
-		tail := text[loc[1]:min(loc[1]+80, len(text))]
-		if m := downloadedCountRe.FindStringSubmatch(tail); m != nil {
-			if n, err := strconv.Atoi(m[1]); err == nil {
-				e.Downloaded = n
-			}
-		}
 		seen[name] = len(entries)
-		entries = append(entries, e)
+		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: -1})
 	}
 	if len(entries) == 0 {
 		return nil, errors.New("no Takeout filenames found in the pasted text — paste the export summary from the Takeout page (the list of takeout-…tgz files)")
@@ -262,22 +321,28 @@ func Synthesize(t *Template, total int) ([]Entry, error) {
 // GroupSummaryIsGrouped reports whether the inventory uses grouped naming.
 func GroupSummaryIsGrouped(entries []Entry) bool {
 	for _, e := range entries {
-		if multiGroupRe.MatchString(e.Filename) {
+		if !e.Unarchived && multiGroupRe.MatchString(e.Filename) {
 			return true
 		}
 	}
 	return false
 }
 
+var groupNumRe = regexp.MustCompile(`-(\d+)-\d+\.[A-Za-z0-9.]+$`)
+
 // GroupSummary renders a compact description of the inventory's shape, e.g.
-// "8 groups: -1- ×19, -2- ×18, …" for grouped exports, for the user to eyeball
-// against the Takeout page.
+// "142 files in 8 groups: group 3 ×19, group 2 ×18, …" for grouped exports,
+// for the user to eyeball against the Takeout page.
 func GroupSummary(entries []Entry) string {
 	groups := make(map[string]int)
-	var order []string
+	var order, unarchived []string
 	for _, e := range entries {
+		if e.Unarchived {
+			unarchived = append(unarchived, e.Filename)
+			continue
+		}
 		key := "ungrouped"
-		if m := regexp.MustCompile(`-(\d+)-\d+\.[A-Za-z0-9.]+$`).FindStringSubmatch(e.Filename); m != nil {
+		if m := groupNumRe.FindStringSubmatch(e.Filename); m != nil {
 			key = m[1]
 		}
 		if _, ok := groups[key]; !ok {
@@ -285,12 +350,26 @@ func GroupSummary(entries []Entry) string {
 		}
 		groups[key]++
 	}
-	if len(order) == 1 && order[0] == "ungrouped" {
-		return fmt.Sprintf("%d files, single sequence", len(entries))
+	var s string
+	switch {
+	case len(order) == 0:
+		s = fmt.Sprintf("%d files", len(entries))
+	case len(order) == 1 && order[0] == "ungrouped":
+		s = fmt.Sprintf("%d files, single sequence", len(entries))
+	default:
+		var parts []string
+		for _, k := range order {
+			parts = append(parts, fmt.Sprintf("group %s ×%d", k, groups[k]))
+		}
+		s = fmt.Sprintf("%d files in %d groups: %s", len(entries), len(order), strings.Join(parts, ", "))
 	}
-	var parts []string
-	for _, k := range order {
-		parts = append(parts, fmt.Sprintf("group %s ×%d", k, groups[k]))
+	if len(unarchived) > 0 {
+		const show = 5
+		names := strings.Join(unarchived[:min(show, len(unarchived))], ", ")
+		if len(unarchived) > show {
+			names += fmt.Sprintf(", and %d more", len(unarchived)-show)
+		}
+		s += fmt.Sprintf("; %d served unarchived: %s", len(unarchived), names)
 	}
-	return fmt.Sprintf("%d files in %d groups: %s", len(entries), len(order), strings.Join(parts, ", "))
+	return s
 }
