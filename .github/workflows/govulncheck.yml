@@ -31,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # main, even when run by hand from another branch.
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - uses: actions/setup-go@v7
