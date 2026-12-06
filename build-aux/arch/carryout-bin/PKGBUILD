@@ -5,7 +5,7 @@
 # `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`, and check the sums
 # against the release's SHA256SUMS.txt.
 pkgname=carryout-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Download helper for Google Takeout"
 arch=('x86_64' 'aarch64')
@@ -17,8 +17,8 @@ depends=()
 options=('!strip' '!debug')
 source_x86_64=("carryout-$pkgver-amd64.deb::$url/releases/download/v$pkgver/carryout-amd64.deb")
 source_aarch64=("carryout-$pkgver-arm64.deb::$url/releases/download/v$pkgver/carryout-arm64.deb")
-sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
-sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums_x86_64=('4bbfdf99e85eb47576f151b9afc6e6f761d2b85010bcfcee1cce44c4c9e19000')
+sha256sums_aarch64=('99637702257647d5b982c4f574a5dc189c87dd17ec70ffd7bf44ca2b45c9fd94')
 
 package() {
   bsdtar -xf data.tar.* -C "$pkgdir"
