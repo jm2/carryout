@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jm2/carryout/internal/checksum"
 	"github.com/jm2/carryout/internal/sniff"
 	"github.com/jm2/carryout/internal/state"
 	"github.com/jm2/carryout/internal/takeout"
@@ -686,6 +687,36 @@ func TestVerifyUnarchivedRejectsWrongSize(t *testing.T) {
 	}
 	if p.Status != state.Corrupt {
 		t.Errorf("status = %s, want corrupt", p.Status)
+	}
+}
+
+func TestVerifyUnarchivedOfUnknownSizeIsNotVerified(t *testing.T) {
+	env := unarchivedEnv(t, nil)
+	p := env.st.Part(2)
+	p.Status = state.Downloaded
+	if err := os.WriteFile(filepath.Join(env.dir, p.Filename), make([]byte, 60), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyPartFile(context.Background(), env.st, env.dir, p, t.Logf) {
+		t.Fatal("uncheckable file reported as failing verification")
+	}
+	if p.Status != state.Done || !p.VerifiedAt.IsZero() {
+		t.Errorf("status = %s, verified at %v; want done but not verified", p.Status, p.VerifiedAt)
+	}
+}
+
+func TestFreshDownloadDropsStaleHashes(t *testing.T) {
+	// Digests from an earlier response don't apply to a new one without any.
+	body := gzipPayload(t, "real ", 2000)
+	env := newTestEnv(t, map[int][]byte{1: body}, 1)
+	env.st.Part(1).Hashes = checksum.Sums{CRC32C: "AAAAAA=="}
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := env.st.Part(1); sum.Done != 1 || !p.Hashes.IsZero() {
+		t.Errorf("summary = %+v, part 1 = %+v", sum, p)
 	}
 }
 

@@ -30,9 +30,14 @@ func (s Sums) IsZero() bool { return s.MD5 == "" && s.CRC32C == "" }
 
 // FromHeader reads X-Goog-Hash, which may be repeated or comma-separated
 // ("crc32c=n03x6A==,md5=Ojk9c3dhfxgoKVVHYwFbHQ=="). Values that don't decode
-// to a digest of the right length are ignored rather than trusted.
+// to a digest of the right length are ignored rather than trusted, and so are
+// the digests of an object stored compressed: they cover the compressed bytes,
+// and Cloud Storage may decompress it on the way here.
 func FromHeader(h http.Header) Sums {
 	var s Sums
+	if enc := h.Get("X-Goog-Stored-Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
+		return s
+	}
 	for _, v := range h.Values("X-Goog-Hash") {
 		for _, kv := range strings.Split(v, ",") {
 			k, val, ok := strings.Cut(strings.TrimSpace(kv), "=")

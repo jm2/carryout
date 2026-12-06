@@ -32,8 +32,15 @@ var indexParamRe = regexp.MustCompile(`(^|&)i=\d+`)
 
 // safeNameRe matches any filename carryout is willing to write. The character
 // set is deliberately narrow ([A-Za-z0-9._-]) so an inventory or capture can
-// never smuggle a path separator, drive colon, or ".." into an on-disk name.
-var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$`)
+// never smuggle in a path separator, drive colon, or hidden or parent-directory
+// name. The length leaves room for ".part" and ".error.html" in the 255 bytes
+// filesystems allow.
+var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,239}$`)
+
+// reservedNameRe matches carryout's own files in the download directory
+// (state, cookies, lock, and their temporary copies), which a download of the
+// same name would overwrite.
+var reservedNameRe = regexp.MustCompile(`(?i)^(?:carryout\.json|carryout\.lock|cookies\.txt)(?:\.|$)`)
 
 // archiveNameRe matches a Takeout archive filename.
 var archiveNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:tgz|tar\.gz|zip|tbz|mbox|gz)$`)
@@ -46,6 +53,9 @@ var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?
 // every downloadable file ("name (Number of times already downloaded: 3)").
 var downloadedNoteRe = regexp.MustCompile(`\(Number of times already downloaded:\s*(\d+)\)`)
 
+// htmlTagRe matches the tags of a saved page.
+var htmlTagRe = regexp.MustCompile(`<[^<>]*>`)
+
 // trailingNumRe splits a single-sequence filename for legacy -parts synthesis.
 var trailingNumRe = regexp.MustCompile(`^(.*-)(\d+)(\.[A-Za-z0-9.]+)$`)
 
@@ -57,7 +67,7 @@ var multiGroupRe = regexp.MustCompile(`-\d+-\d+\.[A-Za-z0-9.]+$`)
 // extension is allowed: besides its own archives, Takeout serves very large
 // files as-is under their original names (e.g. …-009.iso).
 func ValidFilename(name string) bool {
-	return safeNameRe.MatchString(name)
+	return safeNameRe.MatchString(name) && !reservedNameRe.MatchString(name)
 }
 
 // IsArchiveName reports whether name looks like one of Takeout's own archive
@@ -159,10 +169,10 @@ var errTruncatedPaste = errors.New("the paste ends mid-entry — it was almost c
 
 // ParseInventory extracts the ordered file list from text pasted off the
 // Takeout page (the export summary, a saved page, or a plain list of names).
-// Duplicate mentions keep the first occurrence's position.
+// A repeated mention of an archive keeps the first one's position.
 func ParseInventory(text string) ([]Entry, error) {
-	if notes := downloadedNoteRe.FindAllStringSubmatchIndex(text, -1); len(notes) > 0 {
-		return parseSummary(text, notes)
+	if plain := htmlTagRe.ReplaceAllString(text, "\n"); downloadedNoteRe.MatchString(plain) {
+		return parseSummary(plain)
 	}
 	return parseNameList(text)
 }
@@ -172,42 +182,56 @@ func ParseInventory(text string) ([]Entry, error) {
 // followed by its download counter. Every file holds a slot in the export's
 // i= index, so an entry that can't be read is an error, never skipped:
 // dropping one would misnumber every part after it.
-func parseSummary(text string, notes [][]int) ([]Entry, error) {
+func parseSummary(text string) ([]Entry, error) {
 	var entries []Entry
-	seen := make(map[string]bool)
+	seen := make(map[string]string) // lowercased name -> name
+	var skipped strings.Builder     // the text that is in no entry
 	prev := 0
-	for _, m := range notes {
-		gap := text[prev:m[0]]
-		if i := strings.LastIndexAny(gap, ",:\n"); i >= 0 {
-			gap = gap[i+1:]
+	for _, m := range downloadedNoteRe.FindAllStringSubmatchIndex(text, -1) {
+		// A name follows the previous entry's comma, or starts a line; the
+		// first may follow a label ("Downloadable Zips: "). Cut nowhere else:
+		// what's left of a name with a comma in it could pass for another name.
+		name := strings.TrimSpace(text[prev:m[0]])
+		if i := strings.LastIndexByte(name, '\n'); i >= 0 {
+			skipped.WriteString(name[:i+1])
+			name = name[i+1:]
 		}
-		name := strings.TrimSpace(gap)
+		if i := strings.LastIndexByte(name, ':'); i >= 0 && len(entries) == 0 {
+			name = name[i+1:]
+		}
+		name = strings.TrimSpace(strings.TrimLeft(name, ", \t"))
+		prev = m[1]
 		if !ValidFilename(name) {
 			return nil, fmt.Errorf("the export summary lists %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
 		}
-		prev = m[1]
-		if seen[name] {
-			continue
+		archive := strings.HasPrefix(name, "takeout-") && IsArchiveName(name)
+		// Names that differ only in case are one file on Windows and macOS.
+		key := strings.ToLower(name)
+		if first, dup := seen[key]; dup {
+			if archive && first == name {
+				continue // Takeout's own names are unique: a second mention
+			}
+			return nil, fmt.Errorf("the export summary lists %q twice — if you pasted the summary twice, paste it once; if the export holds two files of that name, carryout can't save both in one directory", name)
 		}
-		seen[name] = true
+		seen[key] = name
 		count, err := strconv.Atoi(text[m[2]:m[3]])
 		if err != nil {
 			count = -1
 		}
-		entries = append(entries, Entry{
-			Filename:   name,
-			Index:      -1,
-			Downloaded: count,
-			Unarchived: !strings.HasPrefix(name, "takeout-"),
-		})
+		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: count, Unarchived: !archive})
 	}
-	// Anything left on the last entry's line is a partial entry.
+	// Anything left on the last entry's line is a partial entry, and so is an
+	// unfinished name at the end.
 	rest := text[prev:]
-	if i := strings.IndexByte(rest, '\n'); i >= 0 {
-		rest = rest[:i]
-	}
-	if strings.Trim(rest, " \t\r,") != "" {
+	line, _, _ := strings.Cut(rest, "\n")
+	if strings.Trim(line, " \t\r,") != "" || truncFragRe.MatchString(strings.TrimRight(rest, " \t\r\n,")) {
 		return nil, errTruncatedPaste
+	}
+	skipped.WriteString(rest)
+	for _, name := range inventoryNameRe.FindAllString(skipped.String(), -1) {
+		if seen[strings.ToLower(name)] == "" {
+			return nil, fmt.Errorf("the export summary lists %s without its download counter — part of the summary is missing; copy the whole summary again", name)
+		}
 	}
 	return entries, nil
 }

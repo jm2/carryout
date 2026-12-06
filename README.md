@@ -106,7 +106,9 @@ In your logged-in browser:
 **3. Copy the file list.** On the Takeout page, select and copy the export
 summary — the block listing every `takeout-…tgz` with its "Number of times
 already downloaded" counter. carryout parses filenames, order, and counters
-out of that text; formatting doesn't matter.
+out of that text; formatting doesn't matter. Copy the counters too: files that
+Takeout serves unarchived, because they're too large for an archive, are listed
+under their own names, and the counter is what tells those from other text.
 
 ⚠️ **Big exports: use a file, not a terminal paste.** Terminals silently cut
 a pasted line at 4 KiB — enough for only ~50 entries of that one-line summary.
@@ -241,6 +243,9 @@ outruns the deadline, prioritize which parts matter with `-only`.
   (calibrated against your capture). If Google ever breaks that assumption,
   the Content-Disposition tripwire stops the run on the first mismatched
   part.
+- A file served unarchived is saved only under a plain name (ASCII letters,
+  digits, `.`, `_`, `-`). `init` refuses a list with any other name, such as
+  one with spaces, because skipping the file would misnumber the parts after it.
 
 ## Exit codes
 

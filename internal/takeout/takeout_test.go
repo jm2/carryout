@@ -94,6 +94,12 @@ func TestValidFilenameRejectsTraversal(t *testing.T) {
 		"name with space-001.iso",
 		"",
 		strings.Repeat("a", 256),
+		// carryout's own files, which a download would overwrite
+		"carryout.json",
+		"carryout.json.bak",
+		"Carryout.Lock",
+		"cookies.txt",
+		"cookies.txt.tmp",
 	}
 	for _, name := range bad {
 		if ValidFilename(name) {
@@ -106,6 +112,8 @@ func TestValidFilenameRejectsTraversal(t *testing.T) {
 		"x-001.tar.gz",
 		"codex-forza.horizon.3-010.iso",
 		"E5D59A6AA6DCA41E-00-00-001.mrimg",
+		"carryout-001.iso",
+		"a..b-001.iso",
 	}
 	for _, name := range good {
 		if !ValidFilename(name) {
@@ -202,6 +210,64 @@ func TestParseInventoryDetectsTruncatedUnarchivedEntry(t *testing.T) {
 	cut := unarchivedSummary[:strings.Index(unarchivedSummary, "Forza")+10]
 	if _, err := ParseInventory(cut); err == nil || !strings.Contains(err.Error(), "cut off") {
 		t.Errorf("paste cut inside an unarchived name accepted: err = %v", err)
+	}
+}
+
+// counted renders one export-summary entry.
+func counted(name string) string {
+	return name + " (Number of times already downloaded: 0)"
+}
+
+func TestParseInventoryRefusesAmbiguousSummary(t *testing.T) {
+	// Each of these would otherwise register a wrong name, or drop an entry
+	// and so misnumber every part after it.
+	one := counted("takeout-x-1-001.zip")
+	for label, c := range map[string]struct{ text, want string }{
+		"same name twice":      {one + ", " + counted("backup-002.iso") + ", " + counted("takeout-x-2-001.zip") + ", " + counted("backup-002.iso"), "twice"},
+		"names differ by case": {one + ", " + counted("Backup-002.iso") + ", " + counted("backup-002.iso"), "twice"},
+		"comma in a name":      {one + ", " + counted("Smith, John-002.iso"), `"Smith, John-002.iso"`},
+		"colon in a name":      {one + ", " + counted("Disk: C-002.iso"), `"Disk: C-002.iso"`},
+		"carryout's own file":  {one + ", " + counted("cookies.txt"), `"cookies.txt"`},
+		"no counter":           {one + "\ntakeout-x-1-002.zip\n" + counted("takeout-x-1-003.zip"), "without its download counter"},
+		"no counter at end":    {one + "\ntakeout-x-1-002.zip (Number of ti", "without its download counter"},
+		"cut line":             {one + "\ntakeout-x-1-00", "cut off"},
+	} {
+		if entries, err := ParseInventory(c.text); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: entries = %+v, err = %v, want an error with %q", label, entries, err, c.want)
+		}
+	}
+}
+
+func TestParseInventorySummaryFormatting(t *testing.T) {
+	// "Formatting doesn't matter", as the README says of the paste.
+	const a, b = "takeout-x-1-001.zip", "disk-002.iso"
+	for label, text := range map[string]string{
+		"one line":            "Downloadable Zips: " + counted(a) + ", " + counted(b),
+		"a line each":         "Downloadable Zips:\n" + counted(a) + "\n" + counted(b) + "\n",
+		"CRLF":                "Downloadable Zips:\r\n" + counted(a) + ",\r\n" + counted(b) + "\r\n",
+		"counter on own line": strings.ReplaceAll(counted(a)+"\n"+counted(b), " (", "\n("),
+		"saved page":          `<p>Files: <a href="/d/` + a + `">x</a></p><ul><li><b>` + strings.ReplaceAll(counted(a)+"</li><li><b>"+counted(b), " (", "</b> (") + "</li></ul><p>Total size: 60 GB</p>",
+		"archive repeated":    counted(a) + ", " + counted(b) + ", " + counted(a),
+	} {
+		entries, err := ParseInventory(text)
+		if err != nil {
+			t.Errorf("%s: %v", label, err)
+			continue
+		}
+		if len(entries) != 2 || entries[0] != (Entry{Filename: a, Index: -1}) || entries[1] != (Entry{Filename: b, Index: -1, Unarchived: true}) {
+			t.Errorf("%s: entries = %+v", label, entries)
+		}
+	}
+}
+
+func TestParseInventoryUnarchivedTakeoutName(t *testing.T) {
+	// The user's own file may be called takeout-something too.
+	entries, err := ParseInventory(counted("takeout-x-1-001.zip") + ", " + counted("takeout-disk-002.iso"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Unarchived || !entries[1].Unarchived {
+		t.Errorf("entries = %+v, want only the .iso unarchived", entries)
 	}
 }
 

@@ -34,6 +34,15 @@ func TestFromHeader(t *testing.T) {
 	if got := FromHeader(h); !got.IsZero() {
 		t.Errorf("malformed values accepted: %+v", got)
 	}
+
+	// Digests of the stored bytes say nothing about a body that Cloud Storage
+	// decompresses on the way.
+	for enc, want := range map[string]Sums{"gzip": {}, "identity": {CRC32C: helloCRC32C}} {
+		h = http.Header{"X-Goog-Hash": {"crc32c=" + helloCRC32C}, "X-Goog-Stored-Content-Encoding": {enc}}
+		if got := FromHeader(h); got != want {
+			t.Errorf("stored %s: %+v, want %+v", enc, got, want)
+		}
+	}
 }
 
 func TestHasher(t *testing.T) {

@@ -786,11 +786,12 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 	}
 
 	// X-Goog-Hash describes the whole object. A resume keeps the digests
-	// recorded from the full response that produced the partial file.
+	// recorded from the full response that produced the partial file; a fresh
+	// response replaces them, even with none.
 	var sums checksum.Sums
 	f.update(func() {
-		if got := checksum.FromHeader(resp.Header); !got.IsZero() && (!resuming || p.Hashes.IsZero()) {
-			p.Hashes = got
+		if !resuming || p.Hashes.IsZero() {
+			p.Hashes = checksum.FromHeader(resp.Header)
 		}
 		sums = p.Hashes
 	})
@@ -1033,11 +1034,13 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	logf("part %03d: verifying %s (%s)…", p.Num, p.Filename, HumanBytes(p.ActualSize))
 	start := time.Now()
 	verify := sniff.VerifyFile
+	checkable := true
 	switch {
 	case !p.Hashes.IsZero():
 		verify = func(ctx context.Context, path string) error { return checksum.VerifyFile(ctx, path, p.Hashes) }
 	case p.Unarchived:
 		verify = func(_ context.Context, path string) error { return verifySize(path, p.ExpectedSize) }
+		checkable = p.ExpectedSize > 0
 	}
 	if err := verify(ctx, path); err != nil {
 		if ctx.Err() != nil {
@@ -1054,7 +1057,9 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	now := time.Now().UTC()
 	update(st, logf, func() {
 		p.Status = state.Done
-		p.VerifiedAt = now
+		if checkable {
+			p.VerifiedAt = now
+		}
 		p.LastError = ""
 		if p.ActualSize == 0 {
 			if fi, err := os.Stat(path); err == nil {
@@ -1062,13 +1067,18 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 			}
 		}
 	})
+	if !checkable {
+		logf("part %03d: WARNING — %s is complete as far as carryout can tell, but Google sent no size or hash to verify it against", p.Num, p.Filename)
+		return true
+	}
 	logf("part %03d: verified OK in %s", p.Num, time.Since(start).Round(time.Second))
 	return true
 }
 
 // verifySize is the fallback for a file Takeout serves unarchived when no
 // X-Goog-Hash was recorded for it: a matching length is the most that can be
-// confirmed. An unknown expected size can't be checked at all.
+// confirmed. An unknown expected size can't be checked at all, so then the
+// caller doesn't count the file as verified.
 func verifySize(path string, expected int64) error {
 	fi, err := os.Stat(path)
 	if err != nil {

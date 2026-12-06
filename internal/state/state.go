@@ -126,7 +126,7 @@ func Load(dir string) (*State, error) {
 		if !validStatus(p.Status) {
 			return nil, fmt.Errorf("%s: part %d has unknown status %q — refusing to guess; fix the file or re-init", Path(dir), p.Num, p.Status)
 		}
-		if p.Filename != filepath.Base(p.Filename) || strings.ContainsAny(p.Filename, `/\:`) || strings.Contains(p.Filename, "..") {
+		if p.Filename != filepath.Base(p.Filename) || strings.ContainsAny(p.Filename, `/\:`) || p.Filename == "." || p.Filename == ".." {
 			return nil, fmt.Errorf("%s: part %d has unsafe filename %q", Path(dir), p.Num, p.Filename)
 		}
 	}

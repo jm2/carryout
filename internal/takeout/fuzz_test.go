@@ -12,6 +12,8 @@ func FuzzParseInventory(f *testing.F) {
 	f.Add(realExportSummary())
 	f.Add("takeout-20260818T182058Z-1-001.tgz\ntakeout-20260818T182058Z-1-002.tgz\n")
 	f.Add("Downloadable Zips: takeout-x-001.tgz (Number of times already downloaded: 3), takeout")
+	f.Add(unarchivedSummary)
+	f.Add("<li>takeout-x-001.tgz</li><li><b>disk-002.iso</b> (Number of times already downloaded: 3)</li>")
 	f.Fuzz(func(t *testing.T, s string) {
 		entries, err := ParseInventory(s)
 		if err != nil {
