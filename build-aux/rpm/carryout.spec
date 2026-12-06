@@ -15,7 +15,7 @@
 Name:           carryout
 # Packit replaces Version with the release tag minus its "v" (see .packit.yaml).
 # v0.3.0 is the first tag that carries build-aux/, so nothing older builds.
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Download helper for Google Takeout
 
@@ -59,5 +59,8 @@ build-aux/linux/install-tree.sh %{buildroot} bin-stage %{_prefix}
 %{_bindir}/carryout
 
 %changelog
+* Sun Dec 06 2026 carryout contributors - 0.3.1-1
+- Report the release version from a build that sets none (go install)
+
 * Sat Nov 07 2026 carryout contributors - 0.3.0-1
 - Initial package; v0.3.0 is the first release whose source has build-aux/
