@@ -713,17 +713,29 @@ func cmdVerify(args []string) error {
 		return nil
 	}
 
-	corrupt := 0
+	corrupt, unchecked := 0, 0
 	for _, p := range targets {
 		if ctx.Err() != nil {
 			return errors.New("interrupted — run `carryout verify` again to finish")
 		}
-		if !fetch.VerifyPartFile(ctx, st, *dir, p, logf) && ctx.Err() == nil {
-			corrupt++
+		if !fetch.VerifyPartFile(ctx, st, *dir, p, logf) {
+			if ctx.Err() == nil {
+				corrupt++
+			}
+			continue
 		}
+		st.View(func() {
+			if p.VerifiedAt.IsZero() {
+				unchecked++
+			}
+		})
 	}
 	if corrupt > 0 {
 		return &exitErr{code: 3, err: fmt.Errorf("%d part(s) failed verification", corrupt)}
+	}
+	if unchecked > 0 {
+		fmt.Printf("%d part(s) verified OK; %d couldn't be checked — Google sent no size or hash for them\n", len(targets)-unchecked, unchecked)
+		return nil
 	}
 	fmt.Printf("all %d part(s) verified OK\n", len(targets))
 	return nil

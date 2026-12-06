@@ -53,8 +53,19 @@ var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?
 // every downloadable file ("name (Number of times already downloaded: 3)").
 var downloadedNoteRe = regexp.MustCompile(`\(Number of times already downloaded:\s*(\d+)\)`)
 
+// noteFragRe matches a counter cut off before its closing parenthesis.
+var noteFragRe = regexp.MustCompile(`^\(Number of times already downloaded:\s*\d*$`)
+
+// summaryLabelRe matches the label the first entry may follow ("Downloadable
+// Zips: "). A colon with no space after it is part of a name (a time, say).
+var summaryLabelRe = regexp.MustCompile(`^.*:\s+`)
+
+// htmlMarkupRe recognizes a saved page. Tags are stripped only then: in
+// plain text, '<' and '>' may belong to a filename.
+var htmlMarkupRe = regexp.MustCompile(`(?i)<(?:!doctype\s|/?(?:html|head|body|div|span|p|a|b|i|em|strong|li|ul|ol|table|tbody|tr|td|th|br|h[1-6])(?:\s[^<>]*)?/?>)`)
+
 // htmlTagRe matches the tags of a saved page.
-var htmlTagRe = regexp.MustCompile(`<[^<>]*>`)
+var htmlTagRe = regexp.MustCompile(`<(?:![^<>]*|/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?)>`)
 
 // trailingNumRe splits a single-sequence filename for legacy -parts synthesis.
 var trailingNumRe = regexp.MustCompile(`^(.*-)(\d+)(\.[A-Za-z0-9.]+)$`)
@@ -171,7 +182,11 @@ var errTruncatedPaste = errors.New("the paste ends mid-entry — it was almost c
 // Takeout page (the export summary, a saved page, or a plain list of names).
 // A repeated mention of an archive keeps the first one's position.
 func ParseInventory(text string) ([]Entry, error) {
-	if plain := htmlTagRe.ReplaceAllString(text, "\n"); downloadedNoteRe.MatchString(plain) {
+	plain := text
+	if htmlMarkupRe.MatchString(text) {
+		plain = htmlTagRe.ReplaceAllString(text, "\n")
+	}
+	if downloadedNoteRe.MatchString(plain) {
 		return parseSummary(plain)
 	}
 	return parseNameList(text)
@@ -189,15 +204,16 @@ func parseSummary(text string) ([]Entry, error) {
 	prev := 0
 	for _, m := range downloadedNoteRe.FindAllStringSubmatchIndex(text, -1) {
 		// A name follows the previous entry's comma, or starts a line; the
-		// first may follow a label ("Downloadable Zips: "). Cut nowhere else:
-		// what's left of a name with a comma in it could pass for another name.
+		// first may follow a label. Cut nowhere else: what's left of a name
+		// with a comma in it could pass for another name.
 		name := strings.TrimSpace(text[prev:m[0]])
 		if i := strings.LastIndexByte(name, '\n'); i >= 0 {
 			skipped.WriteString(name[:i+1])
 			name = name[i+1:]
 		}
-		if i := strings.LastIndexByte(name, ':'); i >= 0 && len(entries) == 0 {
-			name = name[i+1:]
+		if loc := summaryLabelRe.FindStringIndex(name); loc != nil && len(entries) == 0 {
+			skipped.WriteString(name[:loc[1]])
+			name = name[loc[1]:]
 		}
 		name = strings.TrimSpace(strings.TrimLeft(name, ", \t"))
 		prev = m[1]
@@ -233,7 +249,23 @@ func parseSummary(text string) ([]Entry, error) {
 			return nil, fmt.Errorf("the export summary lists %s without its download counter — part of the summary is missing; copy the whole summary again", name)
 		}
 	}
+	if endsInNoteFragment(rest) {
+		return nil, errTruncatedPaste
+	}
 	return entries, nil
+}
+
+// endsInNoteFragment reports whether s ends inside a download counter, as a
+// paste cut off after a name on its own line does.
+func endsInNoteFragment(s string) bool {
+	const note = "(Number of times already downloaded:"
+	s = strings.TrimRight(s, " \t\r\n")
+	open := strings.LastIndexByte(s, '(')
+	if open < 0 {
+		return false
+	}
+	frag := s[open:]
+	return strings.HasPrefix(note, frag) || noteFragRe.MatchString(frag)
 }
 
 // parseNameList finds takeout-… archive names in text without per-file
