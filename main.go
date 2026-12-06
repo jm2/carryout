@@ -35,7 +35,7 @@ import (
 // override it, so the commit a release tags must have that release's version
 // here; between releases it identifies dev builds as a pre-release of the next
 // version.
-var version = "0.3.1"
+var version = "0.4.0-dev"
 
 const usageText = `carryout — picks up your Google Takeout order
 
