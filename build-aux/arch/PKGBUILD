@@ -3,11 +3,11 @@
 # Builds the carryout checkout it is copied into. The AUR packages are
 # maintained separately (build-aux/arch/carryout-bin/ is the -bin one).
 # From the repository root:
-#   cp build-aux/arch/PKGBUILD . && CARRYOUT_VERSION=v0.3.0 makepkg -sf
+#   cp build-aux/arch/PKGBUILD . && CARRYOUT_VERSION=v0.3.1 makepkg -sf
 pkgname=carryout
 # The release workflow passes the tag (CARRYOUT_VERSION=v0.3.0-rc.1).
 # pkgver can't hold "-", and "0.3.0rc.1" sorts before "0.3.0" as it should.
-_tag=${CARRYOUT_VERSION:-v0.3.0}
+_tag=${CARRYOUT_VERSION:-v0.3.1}
 _version=${_tag#v}
 pkgver=${_version//-/}
 pkgrel=1

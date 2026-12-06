@@ -31,9 +31,11 @@ import (
 )
 
 // version is the release version, overridden at build time via
-// -ldflags "-X main.version=…" by the release workflow. Between releases it
-// identifies dev builds as a pre-release of the next version.
-var version = "0.3.0-dev"
+// -ldflags "-X main.version=…" by the release workflow. `go install` doesn't
+// override it, so the commit a release tags must have that release's version
+// here; between releases it identifies dev builds as a pre-release of the next
+// version.
+var version = "0.3.1"
 
 const usageText = `carryout — picks up your Google Takeout order
 

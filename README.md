@@ -73,7 +73,7 @@ From a checkout:
 make build                     # ./carryout
 make cross                     # dist/carryout-<os>-<arch> for every release target
 make cross deb ARCH=amd64      # dist/carryout-amd64.deb (needs dpkg-deb)
-cp build-aux/arch/PKGBUILD . && CARRYOUT_VERSION=v0.3.0 makepkg -sf   # Arch
+cp build-aux/arch/PKGBUILD . && CARRYOUT_VERSION=v0.3.1 makepkg -sf   # Arch
 ```
 
 The RPM spec (`build-aux/rpm/carryout.spec`) is the one COPR builds through
