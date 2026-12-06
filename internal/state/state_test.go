@@ -96,6 +96,20 @@ func TestLoadRejectsUnsafeFilename(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsDotsInsideFilename(t *testing.T) {
+	// init registers such names (files Takeout serves unarchived), so Load
+	// must not refuse the directory afterwards.
+	dir := t.TempDir()
+	os.WriteFile(Path(dir), []byte(`{"version":2,"parts":[{"num":1,"filename":"a..b-001.iso","index":0,"status":"pending"}]}`), 0644)
+	if _, err := Load(dir); err != nil {
+		t.Error(err)
+	}
+	os.WriteFile(Path(dir), []byte(`{"version":2,"parts":[{"num":1,"filename":"..","index":0,"status":"pending"}]}`), 0644)
+	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "unsafe filename") {
+		t.Errorf("err = %v, want unsafe-filename rejection", err)
+	}
+}
+
 func TestLoadCorruptHintsAtBackup(t *testing.T) {
 	dir := t.TempDir()
 	s := New(dir)

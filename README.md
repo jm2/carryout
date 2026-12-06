@@ -24,10 +24,12 @@ problem. carryout automates the pickup:
   download cap, expired link) the part is flagged instead of looping. HTTP 429
   honors `Retry-After`. Transfers already streaming when something fails are
   left to finish; those bytes count.
-- **Verifies everything, mostly for free.** Fresh downloads are decompressed
-  and CRC-checked *inline* while they stream, so a clean part is fully
-  verified (the `gzip -t` equivalent) with zero extra disk reads. Resumed,
-  adopted, or unknown-length parts get a full verification pass afterwards.
+- **Verifies everything, mostly for free.** Google sends each file's CRC32C
+  (and an MD5, when it has one) in `X-Goog-Hash`; carryout hashes fresh
+  downloads *inline* while they stream, so a clean part is checked against
+  Google's copy with zero extra disk reads. Resumed parts are re-hashed from disk
+  afterwards. Without those hashes, it falls back to archive checks
+  (decompressing gzip and CRC-checking zip entries, like `gzip -t`).
 - **Resumes anything.** Interrupted parts resume with validated Range
   requests; a byte-complete `.part` left by a crash is finalized without
   spending another download; re-running `carryout get` is always safe.
@@ -110,7 +112,9 @@ In your logged-in browser:
 **3. Copy the file list.** On the Takeout page, select and copy the export
 summary — the block listing every `takeout-…tgz` with its "Number of times
 already downloaded" counter. carryout parses filenames, order, and counters
-out of that text; formatting doesn't matter.
+out of that text; formatting doesn't matter. Copy the counters too: files that
+Takeout serves unarchived, because they're too large for an archive, are listed
+under their own names, and the counter is what tells those from other text.
 
 ⚠️ **Big exports: use a file, not a terminal paste.** Terminals silently cut
 a pasted line at 4 KiB — enough for only ~50 entries of that one-line summary.
@@ -187,7 +191,7 @@ list. The non-obvious ones:
 | `init -parts N` | Skip the file list for simple single-sequence exports only; grouped exports are refused. |
 | `init -force -reuse-capture` | Re-register (e.g. with a corrected file list) reusing the captured URL, headers, and cookies already in the directory — no new browser capture needed. Files already on disk are adopted and re-verified, not re-downloaded. |
 | `get -plain` | Classic timestamped log lines instead of the live progress display (automatic when stdout isn't a terminal). |
-| `get -verify quick` | Skip full decompression checks on clean known-length downloads (magic bytes + size only). Resumed, adopted, and unknown-length parts are always fully verified regardless. |
+| `get -verify quick` | When Google sends no hashes, skip full decompression checks on clean known-length downloads (magic bytes + size only). Google's hashes are always checked, and resumed, adopted, and unknown-length parts are always fully verified regardless. |
 | `get -workers / -max-tries / -stall-timeout / -retry-delay` | Tuning; the defaults (3 / 2 / 2m / 30s) are deliberately conservative. |
 | `get -redo N` | Reset a corrupt/failed part and re-download it (deletes its file; spends a download attempt). |
 | `status -v` | Include completed parts in the table. |
@@ -219,7 +223,7 @@ Designed so the answer to "will this endanger my Google account?" is no:
 |---|---|
 | `carryout.json` | State and audit trail: per-part status, expected vs. actual sizes, serve counts. No secrets. Previous version kept as `.bak`. |
 | `cookies.txt` | Your session cookie header, mode 0600 (on Windows, restrict the directory yourself). Delete it when the pickup is done. |
-| `takeout-…-NNN.tgz` | The archives. `.part` while downloading, renamed when complete. |
+| `takeout-…-NNN.tgz` | The archives, plus any files Takeout serves unarchived under their own names. `.part` while downloading, renamed when complete. |
 | `*.error.html` | Saved copy of any unexpected HTML page Google returns, for diagnosis. |
 | `carryout.lock` | Guards against two carryouts in one directory. |
 
@@ -245,6 +249,9 @@ outruns the deadline, prioritize which parts matter with `-only`.
   (calibrated against your capture). If Google ever breaks that assumption,
   the Content-Disposition tripwire stops the run on the first mismatched
   part.
+- A file served unarchived is saved only under a plain name (ASCII letters,
+  digits, `.`, `_`, `-`). `init` refuses a list with any other name, such as
+  one with spaces, because skipping the file would misnumber the parts after it.
 
 ## Exit codes
 

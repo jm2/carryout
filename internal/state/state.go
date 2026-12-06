@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jm2/carryout/internal/checksum"
 )
 
 const (
@@ -55,10 +57,15 @@ type Part struct {
 	Filename string `json:"filename"`
 	// Index is the part's i= query value from the export inventory; -1 when
 	// the captured URL had no index parameter.
-	Index        int        `json:"index"`
+	Index int `json:"index"`
+	// Unarchived marks a file Takeout serves as-is rather than as one of its
+	// archives; without Google's hashes it can only be checked by size.
+	Unarchived   bool       `json:"unarchived,omitempty"`
 	Status       PartStatus `json:"status"`
 	ExpectedSize int64      `json:"expected_size,omitempty"`
 	ActualSize   int64      `json:"actual_size,omitempty"`
+	// Hashes are the digests Google sent in X-Goog-Hash for this file.
+	Hashes checksum.Sums `json:"hashes,omitzero"`
 	// Attempts counts downloads Google actually started serving — the number
 	// that plausibly counts against Takeout's per-part download limit. It is
 	// seeded at init from the page's "Number of times already downloaded".
@@ -119,7 +126,7 @@ func Load(dir string) (*State, error) {
 		if !validStatus(p.Status) {
 			return nil, fmt.Errorf("%s: part %d has unknown status %q — refusing to guess; fix the file or re-init", Path(dir), p.Num, p.Status)
 		}
-		if p.Filename != filepath.Base(p.Filename) || strings.ContainsAny(p.Filename, `/\:`) || strings.Contains(p.Filename, "..") {
+		if p.Filename != filepath.Base(p.Filename) || strings.ContainsAny(p.Filename, `/\:`) || p.Filename == "." || p.Filename == ".." {
 			return nil, fmt.Errorf("%s: part %d has unsafe filename %q", Path(dir), p.Num, p.Filename)
 		}
 	}

@@ -141,7 +141,7 @@ func cmdInit(args []string) error {
 	curlFile := fs.String("curl-file", "", "read the cURL capture from this file instead of prompting")
 	manifestFile := fs.String("manifest-file", "", "read the export's file list (pasted Takeout page text) from this file")
 	parts := fs.Int("parts", 0, "total part count — ONLY for simple single-sequence exports; grouped exports need the file list")
-	verifyMode := fs.String("verify", "full", "verification mode: full (decompress and check every byte) or quick (magic bytes + size)")
+	verifyMode := fs.String("verify", "full", "verification when Google sends no hashes: full (decompress and check every byte) or quick (magic bytes + size)")
 	force := fs.Bool("force", false, "overwrite an existing carryout.json")
 	reuse := fs.Bool("reuse-capture", false, "with -force: reuse the captured URL, headers, and cookies already in this directory instead of pasting a new capture")
 	if err := parseFlags(fs, args); err != nil {
@@ -164,6 +164,7 @@ func cmdInit(args []string) error {
 
 	var capturedURL, cookie string
 	var headers map[string]string
+	var oldParts []*state.Part
 	if *reuse {
 		if *curlFile != "" {
 			return errors.New("-reuse-capture and -curl-file are mutually exclusive")
@@ -177,6 +178,7 @@ func cmdInit(args []string) error {
 			return fmt.Errorf("-reuse-capture needs the existing cookies: %w", err)
 		}
 		capturedURL, cookie, headers = old.CapturedURL, c, old.Headers
+		oldParts = old.Parts
 	} else {
 		text, err := readCapture(in, *curlFile,
 			`Paste the "Copy as cURL" capture of one part download (the request to
@@ -233,7 +235,14 @@ takeout-download…usercontent.google.com), then press Enter on a blank line:`)
 		if !takeout.ValidFilename(e.Filename) {
 			return fmt.Errorf("unsafe filename in inventory: %q", e.Filename)
 		}
-		p := &state.Part{Num: i + 1, Filename: e.Filename, Index: e.Index, Status: state.Pending}
+		p := &state.Part{Num: i + 1, Filename: e.Filename, Index: e.Index, Unarchived: e.Unarchived, Status: state.Pending}
+		// Adopting an unarchived file already on disk takes the size Google
+		// gave for it, which still holds: it's the same file of the same export.
+		for _, old := range oldParts {
+			if e.Unarchived && old.Filename == e.Filename && old.Index == e.Index {
+				p.ExpectedSize, p.Hashes = old.ExpectedSize, old.Hashes
+			}
+		}
 		if e.Downloaded > 0 {
 			p.Attempts = e.Downloaded
 			seeded++
@@ -704,17 +713,29 @@ func cmdVerify(args []string) error {
 		return nil
 	}
 
-	corrupt := 0
+	corrupt, unchecked := 0, 0
 	for _, p := range targets {
 		if ctx.Err() != nil {
 			return errors.New("interrupted — run `carryout verify` again to finish")
 		}
-		if !fetch.VerifyPartFile(ctx, st, *dir, p, logf) && ctx.Err() == nil {
-			corrupt++
+		if !fetch.VerifyPartFile(ctx, st, *dir, p, logf) {
+			if ctx.Err() == nil {
+				corrupt++
+			}
+			continue
 		}
+		st.View(func() {
+			if p.VerifiedAt.IsZero() {
+				unchecked++
+			}
+		})
 	}
 	if corrupt > 0 {
 		return &exitErr{code: 3, err: fmt.Errorf("%d part(s) failed verification", corrupt)}
+	}
+	if unchecked > 0 {
+		fmt.Printf("%d part(s) verified OK; %d couldn't be checked — Google sent no size or hash for them\n", len(targets)-unchecked, unchecked)
+		return nil
 	}
 	fmt.Printf("all %d part(s) verified OK\n", len(targets))
 	return nil

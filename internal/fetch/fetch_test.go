@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jm2/carryout/internal/checksum"
 	"github.com/jm2/carryout/internal/sniff"
 	"github.com/jm2/carryout/internal/state"
 	"github.com/jm2/carryout/internal/takeout"
@@ -53,11 +57,12 @@ type fakeTakeout struct {
 	rawPage     map[int][]byte // part -> serve this as application/octet-stream
 	cdName      map[int]string // part -> Content-Disposition filename to claim
 	fullBody206 map[int]bool   // part -> answer Range requests with a start-0 206
+	googHash    map[int]string // part -> X-Goog-Hash value to send
 	served      map[int]int    // part -> times body was served
 	requests    map[int]int    // part -> total requests seen
 }
 
-var testPathRe = regexp.MustCompile(`/download/x-(\d+)\.tgz$`)
+var testPathRe = regexp.MustCompile(`/download/x-(\d+)\.[a-z.]+$`)
 
 func (s *fakeTakeout) handler(w http.ResponseWriter, r *http.Request) {
 	m := testPathRe.FindStringSubmatch(r.URL.Path)
@@ -112,6 +117,9 @@ func (s *fakeTakeout) handler(w http.ResponseWriter, r *http.Request) {
 	if cd, ok := s.cdName[num]; ok {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+cd+`"`)
 	}
+	if h, ok := s.googHash[num]; ok {
+		w.Header().Set("X-Goog-Hash", h)
+	}
 	s.served[num]++
 	s.servedOK++
 	if s.flipAfter > 0 && s.servedOK >= s.flipAfter {
@@ -153,6 +161,7 @@ func newTestEnv(t *testing.T, parts map[int][]byte, total int) *testEnv {
 		rawPage:     map[int][]byte{},
 		cdName:      map[int]string{},
 		fullBody206: map[int]bool{},
+		googHash:    map[int]string{},
 		served:      map[int]int{},
 		requests:    map[int]int{},
 	}
@@ -588,6 +597,231 @@ func TestWrongFileServedIsFatal(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(env.dir, env.st.Part(1).Filename)); serr == nil {
 		t.Error("wrong file was written under the expected name")
+	}
+}
+
+func TestNonArchiveBodyForArchivePartIsFatal(t *testing.T) {
+	env := newTestEnv(t, map[int][]byte{1: bytes.Repeat([]byte("not an archive "), 1000)}, 1)
+
+	f := New(env.tmpl, env.st, env.cookie, env.options(t))
+	_, err := f.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "not a recognized archive") {
+		t.Fatalf("err = %v, want refusal of a non-archive body", err)
+	}
+}
+
+// unarchivedEnv registers part 2 as a file Takeout serves as-is (no archive
+// magic or internal checksums).
+func unarchivedEnv(t *testing.T, raw []byte) *testEnv {
+	t.Helper()
+	env := newTestEnv(t, map[int][]byte{1: gzipPayload(t, "one ", 1000), 2: raw}, 2)
+	p := env.st.Part(2)
+	p.Filename = "x-002.iso"
+	p.Unarchived = true
+	if err := env.st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestUnarchivedFileDownloadsAndVerifiesBySize(t *testing.T) {
+	raw := bytes.Repeat([]byte("CD001 iso image bytes "), 4000)
+	for _, full := range []bool{true, false} {
+		t.Run(fmt.Sprintf("full=%v", full), func(t *testing.T) {
+			env := unarchivedEnv(t, raw)
+			opts := env.options(t)
+			opts.FullVerify = full
+			sum, err := New(env.tmpl, env.st, env.cookie, opts).Run(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sum.Done != 2 {
+				t.Fatalf("summary = %+v, want 2 done", sum)
+			}
+			p := env.st.Part(2)
+			got, err := os.ReadFile(filepath.Join(env.dir, p.Filename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, raw) || p.ExpectedSize != int64(len(raw)) {
+				t.Errorf("unarchived part: %d bytes on disk, expected size %d, want %d", len(got), p.ExpectedSize, len(raw))
+			}
+		})
+	}
+}
+
+func TestUnarchivedFileResumes(t *testing.T) {
+	raw := bytes.Repeat([]byte("mrimg "), 8000)
+	env := unarchivedEnv(t, raw)
+	partPath := filepath.Join(env.dir, env.st.Part(2).Filename+".part")
+	if err := os.WriteFile(partPath, raw[:len(raw)/2], 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Done != 2 {
+		t.Fatalf("summary = %+v", sum)
+	}
+	if env.st.Part(2).VerifiedAt.IsZero() {
+		t.Error("resumed unarchived part was not size-verified")
+	}
+	got, _ := os.ReadFile(filepath.Join(env.dir, env.st.Part(2).Filename))
+	if !bytes.Equal(got, raw) {
+		t.Errorf("resumed file mismatch: %d vs %d bytes", len(got), len(raw))
+	}
+}
+
+func TestVerifyUnarchivedRejectsWrongSize(t *testing.T) {
+	env := unarchivedEnv(t, nil)
+	p := env.st.Part(2)
+	p.Status = state.Downloaded
+	p.ExpectedSize = 100
+	if err := os.WriteFile(filepath.Join(env.dir, p.Filename), make([]byte, 60), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if VerifyPartFile(context.Background(), env.st, env.dir, p, t.Logf) {
+		t.Fatal("short unarchived file verified OK")
+	}
+	if p.Status != state.Corrupt {
+		t.Errorf("status = %s, want corrupt", p.Status)
+	}
+}
+
+func TestVerifyUnarchivedOfUnknownSizeIsNotVerified(t *testing.T) {
+	env := unarchivedEnv(t, nil)
+	p := env.st.Part(2)
+	p.Status = state.Downloaded
+	if err := os.WriteFile(filepath.Join(env.dir, p.Filename), make([]byte, 60), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyPartFile(context.Background(), env.st, env.dir, p, t.Logf) {
+		t.Fatal("uncheckable file reported as failing verification")
+	}
+	if p.Status != state.Done || !p.VerifiedAt.IsZero() {
+		t.Errorf("status = %s, verified at %v; want done but not verified", p.Status, p.VerifiedAt)
+	}
+}
+
+func TestFreshDownloadDropsStaleHashes(t *testing.T) {
+	// Digests from an earlier response don't apply to a new one without any.
+	body := gzipPayload(t, "real ", 2000)
+	env := newTestEnv(t, map[int][]byte{1: body}, 1)
+	env.st.Part(1).Hashes = checksum.Sums{CRC32C: "AAAAAA=="}
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := env.st.Part(1); sum.Done != 1 || !p.Hashes.IsZero() {
+		t.Errorf("summary = %+v, part 1 = %+v", sum, p)
+	}
+}
+
+// googHashFor renders body's CRC32C the way Takeout sends it (Cloud Storage
+// composite objects carry no MD5).
+func googHashFor(body []byte) string {
+	c := binary.BigEndian.AppendUint32(nil, crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)))
+	return "crc32c=" + base64.StdEncoding.EncodeToString(c)
+}
+
+func TestGoogHashVerifiesInline(t *testing.T) {
+	parts := map[int][]byte{
+		1: gzipPayload(t, "one ", 1000),
+		2: gzipPayload(t, "two ", 1000),
+	}
+	env := newTestEnv(t, parts, 2)
+	for n, body := range parts {
+		env.fake.googHash[n] = googHashFor(body)
+	}
+	opts := env.options(t)
+	opts.FullVerify = false // hashes are checked in quick mode too
+
+	sum, err := New(env.tmpl, env.st, env.cookie, opts).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Done != 2 {
+		t.Fatalf("summary = %+v, want 2 done", sum)
+	}
+	for n := range parts {
+		p := env.st.Part(n)
+		if p.VerifiedAt.IsZero() || p.Hashes.CRC32C == "" {
+			t.Errorf("part %d not hash-verified: %+v", n, p)
+		}
+	}
+	st2, err := state.Load(env.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Part(2).Hashes != env.st.Part(2).Hashes {
+		t.Errorf("persisted hashes = %+v, want %+v", st2.Part(2).Hashes, env.st.Part(2).Hashes)
+	}
+}
+
+func TestGoogHashMismatchIsCorrupt(t *testing.T) {
+	env := newTestEnv(t, map[int][]byte{1: gzipPayload(t, "real ", 2000)}, 1)
+	env.fake.googHash[1] = googHashFor(gzipPayload(t, "other ", 2000))
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Corrupt != 1 {
+		t.Fatalf("summary = %+v, want 1 corrupt", sum)
+	}
+	if p := env.st.Part(1); p.Status != state.Corrupt || !strings.Contains(p.LastError, "mismatch") {
+		t.Errorf("part 1 = %+v", p)
+	}
+}
+
+func TestGoogHashCatchesBadResume(t *testing.T) {
+	// A .part whose bytes went bad on disk: the resumed file has the right
+	// size but not the right hash.
+	body := gzipPayload(t, "resumable data ", 8000)
+	env := newTestEnv(t, map[int][]byte{1: body}, 1)
+	env.fake.googHash[1] = googHashFor(body)
+	bad := bytes.Clone(body[:len(body)/2])
+	bad[len(bad)/2] ^= 0xff
+	if err := os.WriteFile(filepath.Join(env.dir, env.st.Part(1).Filename+".part"), bad, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Corrupt != 1 {
+		t.Fatalf("summary = %+v, want the resumed file flagged corrupt", sum)
+	}
+	if p := env.st.Part(1); !strings.Contains(p.LastError, "mismatch") {
+		t.Errorf("LastError = %q, want a hash mismatch", p.LastError)
+	}
+}
+
+func TestGoogHashCatchesBadUnarchivedResume(t *testing.T) {
+	// An unarchived file has no internal structure to check, so a .part
+	// whose bytes went bad on disk is only caught by Google's hash.
+	raw := bytes.Repeat([]byte("mrimg "), 8000)
+	env := unarchivedEnv(t, raw)
+	env.fake.googHash[2] = googHashFor(raw)
+	bad := bytes.Clone(raw[:len(raw)/2])
+	bad[10] ^= 0xff
+	if err := os.WriteFile(filepath.Join(env.dir, env.st.Part(2).Filename+".part"), bad, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Corrupt != 1 {
+		t.Fatalf("summary = %+v, want the resumed file flagged corrupt", sum)
+	}
+	if p := env.st.Part(2); !strings.Contains(p.LastError, "mismatch") {
+		t.Errorf("LastError = %q, want a hash mismatch", p.LastError)
 	}
 }
 

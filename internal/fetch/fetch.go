@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jm2/carryout/internal/checksum"
 	"github.com/jm2/carryout/internal/sniff"
 	"github.com/jm2/carryout/internal/state"
 	"github.com/jm2/carryout/internal/takeout"
@@ -336,9 +337,16 @@ func (f *Fetcher) plan(dry bool) (download, verify []*state.Part, notes []string
 				notes = append(notes, fmt.Sprintf("part %03d failed verification earlier — re-download costs an attempt, requeue explicitly with `carryout get -redo %d`", p.Num, p.Num))
 			case state.Pending, state.Attention:
 				if fi, err := os.Stat(final); err == nil {
-					kind, kerr := sniff.FileKind(final)
-					sizeOK := p.ExpectedSize == 0 || fi.Size() == p.ExpectedSize
-					if kerr == nil && kind != "" && sizeOK {
+					var looksComplete bool
+					if p.Unarchived {
+						// no magic bytes to check, so only a known, matching size will do
+						looksComplete = p.ExpectedSize > 0 && fi.Size() == p.ExpectedSize
+					} else {
+						kind, kerr := sniff.FileKind(final)
+						sizeOK := p.ExpectedSize == 0 || fi.Size() == p.ExpectedSize
+						looksComplete = kerr == nil && kind != "" && sizeOK
+					}
+					if looksComplete {
 						// Adopt a complete-looking stray file (e.g. a part the
 						// browser already downloaded) — but never trust it
 						// without full verification.
@@ -777,6 +785,17 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		}
 	}
 
+	// X-Goog-Hash describes the whole object. A resume keeps the digests
+	// recorded from the full response that produced the partial file; a fresh
+	// response replaces them, even with none.
+	var sums checksum.Sums
+	f.update(func() {
+		if !resuming || p.Hashes.IsZero() {
+			p.Hashes = checksum.FromHeader(resp.Header)
+		}
+		sums = p.Hashes
+	})
+
 	kind := ""
 	if !resuming {
 		head, perr := br.Peek(512)
@@ -789,7 +808,7 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 			return f.classifyHTMLPage(p, final, body)
 		}
 		kind = sniff.Kind(head)
-		if kind == "" {
+		if kind == "" && !p.Unarchived {
 			if perr != nil {
 				return &retryableError{fmt.Errorf("connection dropped mid-header (%v)", perr)}
 			}
@@ -818,16 +837,25 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		}
 	}()
 
-	// Inline verification: for a fresh gzip body, decompress alongside the
-	// write so a clean download is fully verified with zero extra disk reads.
-	// Quick mode skips it unless the length is unknown (then it's the only
-	// truncation detector we have).
+	// Inline verification, so a clean download is fully verified with zero
+	// extra disk reads. Google's hashes cover the exact bytes of any file and
+	// are cheap, so they're checked in every mode. Without them, a fresh gzip
+	// body is decompressed alongside the write; quick mode skips that unless
+	// the length is unknown (then it's the only truncation detector we have).
+	var hasher *checksum.Hasher
 	var verifier *sniff.StreamVerifier
-	if kind == "gzip" && (f.opt.FullVerify || expected <= 0) {
+	switch {
+	case resuming:
+	case !sums.IsZero():
+		hasher = checksum.NewHasher(sums)
+	case kind == "gzip" && !p.Unarchived && (f.opt.FullVerify || expected <= 0):
 		verifier = sniff.NewGzipStreamVerifier()
 	}
 	var dst io.Writer = file
-	if verifier != nil {
+	switch {
+	case hasher != nil:
+		dst = io.MultiWriter(file, hasher)
+	case verifier != nil:
 		dst = io.MultiWriter(file, verifier)
 	}
 
@@ -891,23 +919,26 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 		return &fatalError{msg: fmt.Sprintf("part %03d: downloaded %s but expected %s — refusing to trust it", p.Num, HumanBytes(size), HumanBytes(expected))}
 	}
 
-	inlineOK := false
-	if verifier != nil {
-		if verr := verifier.Finish(); verr != nil {
-			// The bytes are what Google sent; keep them for inspection but
-			// record the part as corrupt.
-			_ = os.Remove(final)
-			_ = os.Rename(partPath, final)
-			f.update(func() {
-				p.ActualSize = size
-				p.Status = state.Corrupt
-				p.LastError = "inline verification failed: " + verr.Error()
-			})
-			f.logf("part %03d: VERIFICATION FAILED during download: %v — file kept at %s; requeue with `carryout get -redo %d`", p.Num, verr, final, p.Num)
-			return nil
-		}
-		inlineOK = true
+	var verr error
+	switch {
+	case hasher != nil:
+		verr = hasher.Verify()
+	case verifier != nil:
+		verr = verifier.Finish()
 	}
+	if verr != nil {
+		// Keep the bytes for inspection but record the part as corrupt.
+		_ = os.Remove(final)
+		_ = os.Rename(partPath, final)
+		f.update(func() {
+			p.ActualSize = size
+			p.Status = state.Corrupt
+			p.LastError = "inline verification failed: " + verr.Error()
+		})
+		f.logf("part %03d: VERIFICATION FAILED during download: %v — file kept at %s; requeue with `carryout get -redo %d`", p.Num, verr, final, p.Num)
+		return nil
+	}
+	inlineOK := hasher != nil || verifier != nil
 
 	// A resumed download stitched two transfers together; never trust it on
 	// size alone, even in quick mode.
@@ -921,9 +952,11 @@ func (f *Fetcher) attempt(ctx context.Context, p *state.Part, cookie string) err
 func (f *Fetcher) finalizePart(p *state.Part, partPath, final string, size, expected int64, inlineVerified, requireVerify bool) error {
 	// Quick check on the assembled file (catches a garbage head from an
 	// earlier interrupted attempt that we then resumed on top of).
-	if kind, kerr := sniff.FileKind(partPath); kerr != nil || kind == "" {
-		_ = os.Remove(partPath)
-		return &retryableError{errors.New("assembled file is not a valid archive; discarded it to restart cleanly")}
+	if !p.Unarchived {
+		if kind, kerr := sniff.FileKind(partPath); kerr != nil || kind == "" {
+			_ = os.Remove(partPath)
+			return &retryableError{errors.New("assembled file is not a valid archive; discarded it to restart cleanly")}
+		}
 	}
 
 	// Windows can't always rename over an existing file; clear leftovers.
@@ -1000,7 +1033,16 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	path := filepath.Join(dir, p.Filename)
 	logf("part %03d: verifying %s (%s)…", p.Num, p.Filename, HumanBytes(p.ActualSize))
 	start := time.Now()
-	if err := sniff.VerifyFile(ctx, path); err != nil {
+	verify := sniff.VerifyFile
+	checkable := true
+	switch {
+	case !p.Hashes.IsZero():
+		verify = func(ctx context.Context, path string) error { return checksum.VerifyFile(ctx, path, p.Hashes) }
+	case p.Unarchived:
+		verify = func(_ context.Context, path string) error { return verifySize(path, p.ExpectedSize) }
+		checkable = p.ExpectedSize > 0
+	}
+	if err := verify(ctx, path); err != nil {
 		if ctx.Err() != nil {
 			logf("part %03d: verification interrupted — `carryout verify` will finish it", p.Num)
 			return false
@@ -1015,7 +1057,9 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 	now := time.Now().UTC()
 	update(st, logf, func() {
 		p.Status = state.Done
-		p.VerifiedAt = now
+		if checkable {
+			p.VerifiedAt = now
+		}
 		p.LastError = ""
 		if p.ActualSize == 0 {
 			if fi, err := os.Stat(path); err == nil {
@@ -1023,8 +1067,27 @@ func VerifyPartFile(ctx context.Context, st *state.State, dir string, p *state.P
 			}
 		}
 	})
+	if !checkable {
+		logf("part %03d: WARNING — %s is complete as far as carryout can tell, but Google sent no size or hash to verify it against", p.Num, p.Filename)
+		return true
+	}
 	logf("part %03d: verified OK in %s", p.Num, time.Since(start).Round(time.Second))
 	return true
+}
+
+// verifySize is the fallback for a file Takeout serves unarchived when no
+// X-Goog-Hash was recorded for it: a matching length is the most that can be
+// confirmed. An unknown expected size can't be checked at all, so then the
+// caller doesn't count the file as verified.
+func verifySize(path string, expected int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if expected > 0 && fi.Size() != expected {
+		return fmt.Errorf("size is %s but Google announced %s", HumanBytes(fi.Size()), HumanBytes(expected))
+	}
+	return nil
 }
 
 func update(st *state.State, logf func(string, ...any), fn func()) {
