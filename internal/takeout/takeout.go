@@ -72,6 +72,11 @@ var wideLabelRe = regexp.MustCompile(`^.*：\s*`)
 // plain text, '<' and '>' may belong to a filename.
 var htmlMarkupRe = regexp.MustCompile(`(?i)<(?:!doctype\s|/?(?:html|head|body|div|span|p|a|b|i|em|strong|li|ul|ol|table|tbody|tr|td|th|br|h[1-6])(?:\s[^<>]*)?/?>)`)
 
+// htmlRawRe matches the parts of a saved page that aren't its text: a
+// script, a stylesheet (".a{margin:0}" would pass for a note on a file) and
+// a comment.
+var htmlRawRe = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<!--.*?-->`)
+
 // htmlTagRe matches the tags of a saved page.
 var htmlTagRe = regexp.MustCompile(`<(?:![^<>]*|/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?)>`)
 
@@ -251,7 +256,7 @@ func ParseInventory(text string) ([]Entry, error) {
 	text = strings.TrimPrefix(text, "\uFEFF") // a byte-order mark from the editor that saved the file
 	plain := text
 	if htmlMarkupRe.MatchString(text) {
-		plain = html.UnescapeString(htmlTagRe.ReplaceAllString(text, "\n"))
+		plain = html.UnescapeString(htmlTagRe.ReplaceAllString(htmlRawRe.ReplaceAllString(text, "\n"), "\n"))
 	}
 	if note := findCounter(plain); note != nil {
 		return parseSummary(plain, note)
@@ -291,10 +296,11 @@ var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*\p{Ps}`)
 
 // strayNoteRe matches a filename extension followed by a note shaped like a
 // download counter, in brackets of any kind ("All mail-002.mbox [Downloads:
-// 0]"): a file whose counter carryout doesn't recognize. A heading or a
-// footer has no extension before its note; an extension has a letter, and
-// a date or a number ("13.12.2026 (Dateien: 2)") has none.
-var strayNoteRe = regexp.MustCompile(`\.\pN*\pL[\pL\pN]*` + noteSpace + `*\p{Ps}[^\p{Ps}\p{Pe}\n]*\pL[^\p{Ps}\p{Pe}\n]*?[:：]` + noteSpace + `*\p{Nd}+` + noteSpace + `*\p{Pe}`)
+// 0]", "mail-002.mbox-backup [Downloads: 0]"): a file whose counter carryout
+// doesn't recognize. A heading or a footer has no extension before its note;
+// an extension has a letter, and a date or a number ("13.12.2026 (Dateien:
+// 2)") has none.
+var strayNoteRe = regexp.MustCompile(`\.\pN*\pL[\pL\pN_-]*` + noteSpace + `*\p{Ps}[^\p{Ps}\p{Pe}\n]*\pL[^\p{Ps}\p{Pe}\n]*?[:：]` + noteSpace + `*\p{Nd}+` + noteSpace + `*\p{Pe}`)
 
 // strayNote returns the line of text where strayNoteRe matches, if it does.
 func strayNote(text string) (string, bool) {
@@ -375,9 +381,20 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 	seen := make(map[string]string) // foldCase(name) -> name
 	var skipped strings.Builder     // the text that is in no entry
 	prev := 0
+	spaced := ""    // an entry parted from the counter before it by space alone
+	parted := false // whether one is parted by a separator mark or a line break
 	for _, m := range note.re.FindAllStringSubmatchIndex(text, -1) {
-		if err := gluedToCounter(text, prev, m[1]); err != nil {
-			return nil, err
+		if prev > 0 {
+			switch boundaryAfter(text[prev:m[1]]) {
+			case boundaryNone:
+				return nil, errCounterInName(text[prev:m[1]])
+			case boundarySpace:
+				if spaced == "" {
+					spaced = text[prev:m[1]]
+				}
+			default:
+				parted = true
+			}
 		}
 		// A name follows the previous entry's comma, or starts a line; the
 		// first may follow a label. Cut nowhere else: what's left of a name
@@ -424,8 +441,12 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		}
 		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: count, Unarchived: !archive})
 	}
-	if err := gluedToCounter(text, prev, len(text)); err != nil {
-		return nil, err
+	if spaced != "" && parted {
+		frag, _, _ := strings.Cut(strings.TrimSpace(spaced), "\n")
+		return nil, fmt.Errorf("the export summary has %q after a download counter with only a space between them, where its other entries are parted by a comma or a line break, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", frag)
+	}
+	if prev > 0 && boundaryAfter(text[prev:]) == boundaryNone {
+		return nil, errCounterInName(text[prev:])
 	}
 	// Anything left on the last entry's line is a partial entry, and so is an
 	// unfinished name at the end.
@@ -451,19 +472,50 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 	return entries, nil
 }
 
-// gluedToCounter refuses text that runs on from the counter ending at prev,
-// up to end, with no separator or line break between: the counter was text
-// in a file's name ("report (…: 0)-002.iso"), and cutting the name there
-// would make two entries of one file.
-func gluedToCounter(text string, prev, end int) error {
-	if prev == 0 || prev == end {
-		return nil
+// boundary is what follows a counter. A counter ends an entry only where
+// a separator follows it; text glued on is part of a name that holds counter
+// text ("report (…: 0)-002.iso"), and cutting it there would make two
+// entries of one file.
+type boundary int
+
+const (
+	boundaryNone  boundary = iota // text glued on
+	boundarySpace                 // space alone, then text: a list parted by spaces, or a name
+	boundaryMark                  // a separator mark, such as a comma
+	boundaryLine                  // a line break, or the end
+)
+
+// boundaryAfter classifies s, the text that follows a counter.
+func boundaryAfter(s string) boundary {
+	t := strings.TrimLeftFunc(s, isHorizontalSpace)
+	r, _ := utf8.DecodeRuneInString(t)
+	switch {
+	case t == "" || isLineBreak(r):
+		return boundaryLine
+	case isNameSep(r):
+		return boundaryMark
+	case len(t) < len(s):
+		return boundarySpace
 	}
-	if r, _ := utf8.DecodeRuneInString(text[prev:]); isNameSep(r) {
-		return nil
+	return boundaryNone
+}
+
+func isLineBreak(r rune) bool {
+	switch r {
+	case '\n', '\r', '\v', '\f', 0x85, 0x2028, 0x2029:
+		return true
 	}
-	frag, _, _ := strings.Cut(text[prev:end], "\n")
-	return fmt.Errorf("the export summary has %q right after a download counter, with no comma or line break between, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", strings.TrimSpace(frag))
+	return false
+}
+
+func isHorizontalSpace(r rune) bool {
+	return unicode.IsSpace(r) && !isLineBreak(r)
+}
+
+// errCounterInName refuses frag, text glued on to a counter.
+func errCounterInName(frag string) error {
+	frag, _, _ = strings.Cut(frag, "\n")
+	return fmt.Errorf("the export summary has %q right after a download counter, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", strings.TrimSpace(frag))
 }
 
 // trimName trims the separator before a name in the summary and the space
@@ -513,7 +565,7 @@ func parseNameList(text string) ([]Entry, error) {
 	for _, loc := range locs {
 		name := text[loc[0]:loc[1]]
 		if !ValidFilename(name) {
-			continue
+			return nil, fmt.Errorf("the file list has %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
 		}
 		if _, dup := seen[name]; dup {
 			continue

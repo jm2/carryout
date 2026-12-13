@@ -370,11 +370,15 @@ func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
 		// Counter text in a name: cut there, one file would make two entries.
 		"counter text in a name":        {"takeout-x-1-001.zip（ダウンロード済みの回数：0）、report（ダウンロード済みの回数：0）-002.iso（ダウンロード済みの回数：0）、takeout-x-1-003.zip（ダウンロード済みの回数：0）", `"-002.iso（ダウンロード済みの回数：0）" right after a download counter`},
 		"counter text in the last name": {"takeout-x-1-001.zip（ダウンロード済みの回数：0）、report（ダウンロード済みの回数：0）-002.iso", `"-002.iso" right after a download counter`},
-		"separator it doesn't know":     {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
-		"cut in a counter":              {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
-		"counter left open":             {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
-		"cut in a full-width note":      {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
-		"cut in the first note":         {"takeout-x-1-001.zip（ダウンロード", "cut off"},
+		// Parted from the counter before it by a space alone, where the other
+		// entries are parted by a comma: counter text in a name.
+		"counter text and a space in a name":  {"takeout-x-1-001.zip（回数：0）、report（回数：0） copy-002.iso（回数：0）、takeout-x-1-003.zip（回数：0）", `"copy-002.iso（回数：0）" after a download counter with only a space`},
+		"a note after a hyphenated extension": {"takeout-x-1-001.zip (Downloads: 0)\nmail-002.mbox-backup [Downloads: 0]\ntakeout-x-1-003.zip (Downloads: 0)", `in "mail-002.mbox-backup [Downloads: 0]"`},
+		"separator it doesn't know":           {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
+		"cut in a counter":                    {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
+		"counter left open":                   {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
+		"cut in a full-width note":            {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
+		"cut in the first note":               {"takeout-x-1-001.zip（ダウンロード", "cut off"},
 		// a summary saved in Windows-1252, or by Windows PowerShell's ">" (UTF-16)
 		"not UTF-8":           {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
 		"not UTF-8, label":    {"takeout-x-1-001.zip (T\xe9l\xe9chargements : 0), takeout-x-1-002.zip (T\xe9l\xe9chargements : 0)", "isn't UTF-8"},
@@ -430,12 +434,15 @@ func TestParseInventorySummaryFormatting(t *testing.T) {
 	// "Formatting doesn't matter", as the README says of the paste.
 	const a, b = "takeout-x-1-001.zip", "disk-002.iso"
 	for label, text := range map[string]string{
-		"one line":            "Downloadable Zips: " + counted(a) + ", " + counted(b),
-		"a line each":         "Downloadable Zips:\n" + counted(a) + "\n" + counted(b) + "\n",
-		"CRLF":                "Downloadable Zips:\r\n" + counted(a) + ",\r\n" + counted(b) + "\r\n",
-		"counter on own line": strings.ReplaceAll(counted(a)+"\n"+counted(b), " (", "\n("),
-		"saved page":          `<p>Files: <a href="/d/` + a + `">x</a></p><ul><li><b>` + strings.ReplaceAll(counted(a)+"</li><li><b>"+counted(b), " (", "</b> (") + "</li></ul><p>Total size: 60 GB</p>",
-		"archive repeated":    counted(a) + ", " + counted(b) + ", " + counted(a),
+		"one line":             "Downloadable Zips: " + counted(a) + ", " + counted(b),
+		"a line each":          "Downloadable Zips:\n" + counted(a) + "\n" + counted(b) + "\n",
+		"CRLF":                 "Downloadable Zips:\r\n" + counted(a) + ",\r\n" + counted(b) + "\r\n",
+		"counter on own line":  strings.ReplaceAll(counted(a)+"\n"+counted(b), " (", "\n("),
+		"saved page":           `<p>Files: <a href="/d/` + a + `">x</a></p><ul><li><b>` + strings.ReplaceAll(counted(a)+"</li><li><b>"+counted(b), " (", "</b> (") + "</li></ul><p>Total size: 60 GB</p>",
+		"archive repeated":     counted(a) + ", " + counted(b) + ", " + counted(a),
+		"spaces alone between": counted(a) + " " + counted(b),
+		"saved page with styles and scripts": `<html><head><style>.a{margin:0} .b {top: 1}</style><script>var x={a:1};</script></head><body><!-- {b:2} --><ul><li><b>` +
+			strings.ReplaceAll(counted(a)+"</li><li><b>"+counted(b), " (", "</b> (") + "</li></ul></body></html>",
 	} {
 		entries, err := ParseInventory(text)
 		if err != nil {
@@ -568,6 +575,20 @@ func TestParseInventoryDedupsAndPlainLists(t *testing.T) {
 	}
 	if _, err := ParseInventory("no filenames here"); err == nil {
 		t.Error("expected error for empty inventory")
+	}
+}
+
+func TestParseInventoryPlainListEdges(t *testing.T) {
+	// CSS on a saved page isn't a note on a file.
+	entries, err := ParseInventory("<html><head><style>.a{margin:0}</style></head><body><p>takeout-x-1-001.zip</p><p>takeout-x-1-002.zip</p></body></html>")
+	if err != nil || len(entries) != 2 {
+		t.Errorf("saved page with a style: entries = %+v, err = %v", entries, err)
+	}
+	// A name carryout can't save is refused, not skipped: skipping it would
+	// misnumber every later part.
+	long := "takeout-" + strings.Repeat("x", 230) + ".zip"
+	if _, err := ParseInventory("takeout-x-1-001.zip\n" + long + "\ntakeout-x-1-003.zip"); err == nil || !strings.Contains(err.Error(), "can't save") {
+		t.Errorf("a name too long to save: err = %v", err)
 	}
 }
 
