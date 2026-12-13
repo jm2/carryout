@@ -1,0 +1,2 @@
+go test fuzz v1
+string("takeout-0.zip(00\xa6A00：0)00")

@@ -91,15 +91,43 @@ func TestValidFilenameRejectsTraversal(t *testing.T) {
 		"x:alt-001.tgz",
 		".hidden-001.tgz",
 		"..",
-		"name with space-001.iso",
 		"",
 		strings.Repeat("a", 256),
+		strings.Repeat("あ", 81), // 243 bytes
+		"\xff-001.iso",
+		// what Windows forbids or drops
+		"quote\"d-001.iso",
+		"star*-001.iso",
+		"pipe|-001.iso",
+		"what?-001.iso",
+		"a<b-001.iso",
+		"trailing dot.",
+		"trailing space ",
+		" leading space-001.iso",
+		"NUL.mbox",
+		"con",
+		"nul .txt",
+		"COM1.tar.gz",
+		"LPT¹.iso",
+		"CONOUT$",
+		// what would hide what the name says
+		"tab\there-001.iso",
+		"new\nline-001.iso",
+		"del\x7f-001.iso",
+		"bidi\u202egpj.exe",
+		"zero\u200bwidth-001.iso",
+		"line\u2028sep-001.iso",
+		// a list separator the summary's parser would have stripped
+		",comma-001.iso",
+		"、comma-001.iso",
 		// carryout's own files, which a download would overwrite
 		"carryout.json",
 		"carryout.json.bak",
 		"Carryout.Lock",
 		"cookies.txt",
 		"cookies.txt.tmp",
+		"coo\u212Aies.txt", // a Kelvin sign: cookies.txt on macOS
+		"cookie\u017F.txt", // a long s
 	}
 	for _, name := range bad {
 		if ValidFilename(name) {
@@ -114,6 +142,15 @@ func TestValidFilenameRejectsTraversal(t *testing.T) {
 		"E5D59A6AA6DCA41E-00-00-001.mrimg",
 		"carryout-001.iso",
 		"a..b-001.iso",
+		"All mail Including Spam and Trash-002.mbox",
+		"Alle e-mail, inclusief e-mails in de mappen _Spam_ en _Prullenbak_-002.mbox",
+		"すべてのメール-002.mbox",
+		"Cafe\u0301 (2019) [final]-002.iso",
+		"vacation \U0001F468\u200d\U0001F469\u200d\U0001F467-002.mp4",
+		"-dash-002.iso",
+		"Con artist-002.iso",
+		"NULL-002.iso",
+		strings.Repeat("あ", 80), // 240 bytes
 	}
 	for _, name := range good {
 		if !ValidFilename(name) {
@@ -190,7 +227,7 @@ func TestParseInventoryKeepsUnarchivedFiles(t *testing.T) {
 		t.Error("unarchived files alone counted as a grouped export")
 	}
 	sum := GroupSummary(entries)
-	for _, s := range []string{"7 files in 3 groups", "3 served unarchived", "codex-forza.horizon.3-010.iso"} {
+	for _, s := range []string{"7 files in 3 groups", "3 served unarchived", `"codex-forza.horizon.3-010.iso"`} {
 		if !strings.Contains(sum, s) {
 			t.Errorf("GroupSummary = %q, missing %q", sum, s)
 		}
@@ -199,10 +236,127 @@ func TestParseInventoryKeepsUnarchivedFiles(t *testing.T) {
 
 func TestParseInventoryRefusesUnusableSummaryEntry(t *testing.T) {
 	text := "Downloadable Zips: takeout-x-1-001.zip (Number of times already downloaded: 0), " +
-		"My Video-002.mp4 (Number of times already downloaded: 0), " +
+		"My Video?-002.mp4 (Number of times already downloaded: 0), " +
 		"takeout-x-1-002.zip (Number of times already downloaded: 0)"
 	if _, err := ParseInventory(text); err == nil || !strings.Contains(err.Error(), "misnumber") {
 		t.Fatalf("err = %v, want refusal rather than a silently skipped entry", err)
+	}
+}
+
+// dutchSummary is the export of issue #15 as a Dutch Takeout page shows it:
+// the counters aren't in English, and Gmail's mailbox, served unarchived,
+// has spaces and a comma in its name.
+const dutchSummary = "Overzicht van export\nDownloadbare zips: " +
+	"takeout-20261209T101608Z-1-001.zip (Aantal keer al gedownload: 0), " +
+	"takeout-20261209T101608Z-1-002.zip (Aantal keer al gedownload: 0), " +
+	"Alle e-mail, inclusief e-mails in de mappen _Spam_ en _Prullenbak_-002.mbox (Aantal keer al gedownload: 1), " +
+	"takeout-20261209T101608Z-2-001.zip (Aantal keer al gedownload: 0), " +
+	"takeout-20261209T101608Z-3-001.zip (Aantal keer al gedownload: 2)\n" +
+	"Totale grootte van je export: 112,4 GB\n"
+
+func TestParseInventoryLocalizedSummary(t *testing.T) {
+	entries, err := ParseInventory(dutchSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Entry{
+		{Filename: "takeout-20261209T101608Z-1-001.zip", Index: 0},
+		{Filename: "takeout-20261209T101608Z-1-002.zip", Index: 1},
+		{Filename: "Alle e-mail, inclusief e-mails in de mappen _Spam_ en _Prullenbak_-002.mbox", Index: 2, Downloaded: 1, Unarchived: true},
+		{Filename: "takeout-20261209T101608Z-2-001.zip", Index: 3},
+		{Filename: "takeout-20261209T101608Z-3-001.zip", Index: 4, Downloaded: 2},
+	}
+	tmpl, err := Derive("https://host.example/download/takeout-20261209T101608Z-1-001.zip?j=x&i=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Calibrate(entries, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("parsed %d entries, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Errorf("entries[%d] = %+v, want %+v", i, entries[i], want[i])
+		}
+	}
+	if got := tmpl.BuildURL(entries[2].Filename, entries[2].Index); got != "https://host.example/download/Alle%20e-mail,%20inclusief%20e-mails%20in%20de%20mappen%20_Spam_%20en%20_Prullenbak_-002.mbox?j=x&i=2" {
+		t.Errorf("BuildURL = %s", got)
+	}
+}
+
+func TestParseInventoryOtherLanguages(t *testing.T) {
+	// The counter's wording is read off the paste, whatever the language;
+	// these stand in for pages carryout has never seen.
+	for label, c := range map[string]struct {
+		text  string
+		names []string
+		count []int
+	}{
+		"French, no-break space before the colon": {
+			"Fichiers téléchargeables : takeout-x-1-001.zip (Nombre de téléchargements\u00a0: 0), Tous les e-mails-002.mbox (Nombre de téléchargements\u00a0: 3)",
+			[]string{"takeout-x-1-001.zip", "Tous les e-mails-002.mbox"}, []int{0, 3},
+		},
+		"Japanese, full-width punctuation": {
+			"ダウンロード可能な ZIP ファイル：takeout-x-1-001.zip（ダウンロード済みの回数：1）、すべてのメール-002.mbox（ダウンロード済みの回数：0）",
+			[]string{"takeout-x-1-001.zip", "すべてのメール-002.mbox"}, []int{1, 0},
+		},
+		"German, a line each": {
+			"Herunterladbare ZIP-Dateien:\ntakeout-x-1-001.zip (Anzahl bisheriger Downloads: 0)\nAlle E-Mails-002.mbox (Anzahl bisheriger Downloads: 0)\n",
+			[]string{"takeout-x-1-001.zip", "Alle E-Mails-002.mbox"}, []int{0, 0},
+		},
+		"Arabic digits": {
+			"takeout-x-1-001.zip (عدد مرات التنزيل: ٣)، بريد-002.mbox (عدد مرات التنزيل: ٠)",
+			[]string{"takeout-x-1-001.zip", "بريد-002.mbox"}, []int{-1, -1},
+		},
+		"English, every file unarchived": {
+			counted("disk-001.iso") + ", " + counted("disk-002.iso"),
+			[]string{"disk-001.iso", "disk-002.iso"}, []int{0, 0},
+		},
+		"saved page with an entity": {
+			`<li><b>takeout-x-1-001.zip</b> (Number of times already downloaded: 0)</li><li><b>Tom &amp; Jerry-002.iso</b>&nbsp;(Number of times already downloaded: 0)</li>`,
+			[]string{"takeout-x-1-001.zip", "Tom & Jerry-002.iso"}, []int{0, 0},
+		},
+		"byte-order mark": {
+			"\uFEFF" + counted("disk-001.iso") + ", " + counted("takeout-x-1-001.zip"),
+			[]string{"disk-001.iso", "takeout-x-1-001.zip"}, []int{0, 0},
+		},
+	} {
+		entries, err := ParseInventory(c.text)
+		if err != nil {
+			t.Errorf("%s: %v", label, err)
+			continue
+		}
+		if len(entries) != len(c.names) {
+			t.Errorf("%s: entries = %+v", label, entries)
+			continue
+		}
+		for i, e := range entries {
+			if e.Filename != c.names[i] || e.Downloaded != c.count[i] || e.Unarchived != !strings.HasPrefix(c.names[i], "takeout-") {
+				t.Errorf("%s: entries[%d] = %+v, want %q downloaded %d", label, i, e, c.names[i], c.count[i])
+			}
+		}
+	}
+}
+
+func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
+	one := "takeout-x-1-001.zip (Aantal keer al gedownload: 0)"
+	for label, c := range map[string]struct{ text, want string }{
+		// Without a colon, the note isn't recognizably a counter: read as a
+		// plain list, the summary would lose the mailbox.
+		"counter without a colon":   {"takeout-x-1-001.zip (0 keer gedownload), Alle e-mail-002.mbox (1 keer gedownload)", "doesn't recognize"},
+		"separator it doesn't know": {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
+		"cut in a counter":          {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
+		"counter left open":         {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
+		"cut in a full-width note":  {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
+		"cut in the first note":     {"takeout-x-1-001.zip（ダウンロード", "cut off"},
+		// a summary saved in Windows-1252 rather than UTF-8
+		"not UTF-8": {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
+	} {
+		if entries, err := ParseInventory(c.text); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: entries = %+v, err = %v, want an error with %q", label, entries, err, c.want)
+		}
 	}
 }
 
@@ -225,7 +379,7 @@ func TestParseInventoryRefusesAmbiguousSummary(t *testing.T) {
 	for label, c := range map[string]struct{ text, want string }{
 		"same name twice":      {one + ", " + counted("backup-002.iso") + ", " + counted("takeout-x-2-001.zip") + ", " + counted("backup-002.iso"), "twice"},
 		"names differ by case": {one + ", " + counted("Backup-002.iso") + ", " + counted("backup-002.iso"), "twice"},
-		"comma in a name":      {one + ", " + counted("Smith, John-002.iso"), `"Smith, John-002.iso"`},
+		"Unicode case":         {one + ", " + counted("Straße-002.iso") + ", " + counted("\u017Ftraße-002.iso"), "twice"},
 		"colon in a name":      {one + ", " + counted("Disk: C-002.iso"), `"Disk: C-002.iso"`},
 		"colon in first name":  {counted("backup-08:13:57.iso") + ", " + one, `"backup-08:13:57.iso"`},
 		"colon after a label":  {"Downloadable Zips: " + counted("backup-08:13:57.iso"), `"backup-08:13:57.iso"`},
@@ -263,6 +417,25 @@ func TestParseInventorySummaryFormatting(t *testing.T) {
 		}
 		if len(entries) != 2 || entries[0] != (Entry{Filename: a, Index: -1}) || entries[1] != (Entry{Filename: b, Index: -1, Unarchived: true}) {
 			t.Errorf("%s: entries = %+v", label, entries)
+		}
+	}
+}
+
+func TestParseInventoryKeepsNamesWithCommas(t *testing.T) {
+	// A name is everything from the previous counter on: a comma inside it
+	// doesn't split it.
+	one := counted("takeout-x-1-001.zip")
+	entries, err := ParseInventory("Downloadable Zips: " + counted("Smith, John-001.iso") + ", " + one + ",\n" + counted("All mail Including Spam and Trash-002.mbox"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Smith, John-001.iso", "takeout-x-1-001.zip", "All mail Including Spam and Trash-002.mbox"}
+	if len(entries) != len(want) {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for i, w := range want {
+		if entries[i].Filename != w {
+			t.Errorf("entries[%d] = %q, want %q", i, entries[i].Filename, w)
 		}
 	}
 }

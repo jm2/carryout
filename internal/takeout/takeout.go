@@ -16,11 +16,14 @@ package takeout
 import (
 	"errors"
 	"fmt"
+	"html"
 	"net/url"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrRedirectURL is returned when the capture is of the takeout.google.com
@@ -30,12 +33,17 @@ Capture the request to takeout-download…usercontent.google.com instead: in Dev
 
 var indexParamRe = regexp.MustCompile(`(^|&)i=\d+`)
 
-// safeNameRe matches any filename carryout is willing to write. The character
-// set is deliberately narrow ([A-Za-z0-9._-]) so an inventory or capture can
-// never smuggle in a path separator, drive colon, or hidden or parent-directory
-// name. The length leaves room for ".part" and ".error.html" in the 255 bytes
-// filesystems allow.
-var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,239}$`)
+// maxNameBytes leaves room for ".part" and ".error.html" in the 255 bytes
+// filesystems allow a name.
+const maxNameBytes = 240
+
+// forbiddenNameChars are the characters Windows refuses in a name, which
+// include every path separator and the drive colon.
+const forbiddenNameChars = `<>:"/\|?*`
+
+// windowsDeviceRe matches the names Windows keeps for its devices, whatever
+// the extension: there, a download saved as NUL.mbox would vanish.
+var windowsDeviceRe = regexp.MustCompile(`(?i)^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\..*)?$`)
 
 // reservedNameRe matches carryout's own files in the download directory
 // (state, cookies, lock, and their temporary copies), which a download of the
@@ -49,16 +57,13 @@ var archiveNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:tgz|tar
 // (saved page HTML, plain lists).
 var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?:tgz|tar\.gz|zip|tbz|mbox)`)
 
-// downloadedNoteRe matches the counter the page's export summary puts after
-// every downloadable file ("name (Number of times already downloaded: 3)").
-var downloadedNoteRe = regexp.MustCompile(`\(Number of times already downloaded:\s*(\d+)\)`)
-
-// noteFragRe matches a counter cut off before its closing parenthesis.
-var noteFragRe = regexp.MustCompile(`^\(Number of times already downloaded:\s*\d*$`)
-
 // summaryLabelRe matches the label the first entry may follow ("Downloadable
 // Zips: "). A colon with no space after it is part of a name (a time, say).
 var summaryLabelRe = regexp.MustCompile(`^.*:\s+`)
+
+// archiveTailRe finds a Takeout archive name at the end of the first entry,
+// after a label whose punctuation summaryLabelRe doesn't know.
+var archiveTailRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(` + inventoryNameRe.String() + `)$`)
 
 // htmlMarkupRe recognizes a saved page. Tags are stripped only then: in
 // plain text, '<' and '>' may belong to a filename.
@@ -74,11 +79,66 @@ var trailingNumRe = regexp.MustCompile(`^(.*-)(\d+)(\.[A-Za-z0-9.]+)$`)
 // numeric synthesis would generate URLs that don't exist.
 var multiGroupRe = regexp.MustCompile(`-\d+-\d+\.[A-Za-z0-9.]+$`)
 
-// ValidFilename reports whether name is safe to use as an on-disk name. Any
-// extension is allowed: besides its own archives, Takeout serves very large
-// files as-is under their original names (e.g. …-009.iso).
+// ValidFilename reports whether name is safe to use as an on-disk name on
+// every platform carryout runs on. Besides its own archives, Takeout serves
+// very large files as-is under their original names, in any language
+// ("All mail Including Spam and Trash-002.mbox"), so a name may hold any
+// printable character but those that could take it out of the download
+// directory, mean something else on Windows, or hide what the name says: no
+// character Windows forbids (separators and the drive colon among them), no
+// control or invisible formatting character, no hidden or parent-directory
+// name, no space at either end nor dot at the end (Windows drops them), no
+// Windows device name, and none of carryout's own files. A name can't start
+// with a list separator either: the export summary's parser strips those.
 func ValidFilename(name string) bool {
-	return safeNameRe.MatchString(name) && !reservedNameRe.MatchString(name)
+	if name == "" || len(name) > maxNameBytes || !utf8.ValidString(name) {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(name)
+	last, _ := utf8.DecodeLastRuneInString(name)
+	if first == '.' || isNameSep(first) || last == '.' || unicode.IsSpace(last) {
+		return false
+	}
+	for _, r := range name {
+		if !nameRune(r) {
+			return false
+		}
+	}
+	return !reservedNameRe.MatchString(name) && !windowsDeviceRe.MatchString(name)
+}
+
+// foldCase spells s one way for all the spellings that differ only in case,
+// as Windows and macOS compare names: by Unicode case folding, under which
+// the Kelvin sign is a K and the long s an S.
+func foldCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			m = min(m, f)
+		}
+		return m
+	}, s)
+}
+
+// nameRune reports whether r may appear in a filename. Characters Unicode
+// hasn't assigned yet (as of this Go) are allowed, so that a newer emoji
+// doesn't make a whole export unusable.
+func nameRune(r rune) bool {
+	switch {
+	case strings.ContainsRune(forbiddenNameChars, r):
+		return false
+	case r == '\u200c' || r == '\u200d':
+		// The zero-width joiners, which Persian, Indic scripts and emoji
+		// sequences need.
+		return true
+	}
+	return !unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// isNameSep reports whether r separates the export summary's entries: a
+// space, or a list separator in any of the languages Takeout is in.
+func isNameSep(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(",;，、،؛；", r)
 }
 
 // IsArchiveName reports whether name looks like one of Takeout's own archive
@@ -182,14 +242,97 @@ var errTruncatedPaste = errors.New("the paste ends mid-entry — it was almost c
 // Takeout page (the export summary, a saved page, or a plain list of names).
 // A repeated mention of an archive keeps the first one's position.
 func ParseInventory(text string) ([]Entry, error) {
+	text = strings.TrimPrefix(text, "\uFEFF") // a byte-order mark from the editor that saved the file
 	plain := text
 	if htmlMarkupRe.MatchString(text) {
-		plain = htmlTagRe.ReplaceAllString(text, "\n")
+		plain = html.UnescapeString(htmlTagRe.ReplaceAllString(text, "\n"))
 	}
-	if downloadedNoteRe.MatchString(plain) {
-		return parseSummary(plain)
+	if note := findCounter(plain); note != nil {
+		return parseSummary(plain, note)
 	}
-	return parseNameList(text)
+	entries, err := parseNameList(text)
+	if err != nil {
+		return nil, err
+	}
+	// A list that notes something after its archive names is an export
+	// summary whose counters went unrecognized. Read as a plain list, it
+	// would lose the files Takeout serves unarchived, and misnumber every
+	// part after one.
+	for _, loc := range inventoryNameRe.FindAllStringIndex(plain, -1) {
+		if noteOpenRe.MatchString(plain[loc[1]:]) {
+			return nil, fmt.Errorf("the file list has a note after %s that carryout doesn't recognize as the export summary's download counter, so it can't tell which other names in it are files — and missing one would misnumber every later part. Copy the whole summary, counters included; if you did, please report this at https://github.com/jm2/carryout/issues with what the note says", plain[loc[0]:loc[1]])
+		}
+	}
+	return entries, nil
+}
+
+// noteSpace matches the spacing in and around a counter: any space,
+// including the no-break spaces of French typography.
+const noteSpace = `[\s\p{Z}\x{85}]`
+
+// counterShapeRe matches the download counter where it must be, right
+// after an archive name: a parenthesized label that ends in a colon, then
+// the count ("(Number of times already downloaded: 3)", "(Aantal keer
+// gedownload: 3)", "（ダウンロード回数：3）"). Group 1 is the note up to its count.
+var counterShapeRe = regexp.MustCompile(`^` + noteSpace + `*([(（][^()（）\n]*\pL[^()（）\n]*?[:：])` + noteSpace + `*\p{Nd}+` + noteSpace + `*[)）]`)
+
+// noteOpenRe matches the start of any parenthesized note.
+var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*[(（]`)
+
+// englishCounter is the counter of an English page. It is known without an
+// archive name before it, for an export of files that are all unarchived.
+var englishCounter = newCounter("(Number of times already downloaded:")
+
+// counter is the download counter the export summary puts after every
+// downloadable file. Its wording is in the language of the Takeout page.
+type counter struct {
+	head string         // the note up to its count, as pasted: "(Number of times already downloaded:"
+	re   *regexp.Regexp // a whole note; group 1 is the count
+	cut  *regexp.Regexp // a note cut off after its label
+}
+
+// newCounter makes the counter whose note starts with head, an opening
+// parenthesis and a label. Spacing may vary from note to note. Nil means
+// head can't be made a pattern.
+func newCounter(head string) *counter {
+	// A pattern must be UTF-8. Each byte that isn't becomes U+FFFD, which
+	// matches it in the text.
+	runes := string([]rune(head))
+	_, size := utf8.DecodeRuneInString(runes)
+	var label strings.Builder
+	for i, w := range strings.Fields(runes[size:]) {
+		if i > 0 {
+			label.WriteString(noteSpace + "+")
+		}
+		label.WriteString(regexp.QuoteMeta(w))
+	}
+	note := regexp.QuoteMeta(runes[:size]) + noteSpace + "*" + label.String() + noteSpace + "*"
+	re, err := regexp.Compile(note + `(\p{Nd}+)` + noteSpace + `*[)）]`)
+	if err != nil {
+		return nil
+	}
+	cut, err := regexp.Compile(`^` + note + `\p{Nd}*` + noteSpace + `*$`)
+	if err != nil {
+		return nil
+	}
+	return &counter{head: head, re: re, cut: cut}
+}
+
+// findCounter learns the counter's wording from the text: it is the note
+// that follows an archive name. Nil means the text has no counters (or none
+// carryout can read).
+func findCounter(text string) *counter {
+	for _, loc := range inventoryNameRe.FindAllStringIndex(text, -1) {
+		if m := counterShapeRe.FindStringSubmatch(text[loc[1]:]); m != nil {
+			if c := newCounter(m[1]); c != nil {
+				return c
+			}
+		}
+	}
+	if englishCounter.re.MatchString(text) {
+		return englishCounter
+	}
+	return nil
 }
 
 // parseSummary reads the export summary, where every downloadable file —
@@ -197,12 +340,12 @@ func ParseInventory(text string) ([]Entry, error) {
 // followed by its download counter. Every file holds a slot in the export's
 // i= index, so an entry that can't be read is an error, never skipped:
 // dropping one would misnumber every part after it.
-func parseSummary(text string) ([]Entry, error) {
+func parseSummary(text string, note *counter) ([]Entry, error) {
 	var entries []Entry
-	seen := make(map[string]string) // lowercased name -> name
+	seen := make(map[string]string) // foldCase(name) -> name
 	var skipped strings.Builder     // the text that is in no entry
 	prev := 0
-	for _, m := range downloadedNoteRe.FindAllStringSubmatchIndex(text, -1) {
+	for _, m := range note.re.FindAllStringSubmatchIndex(text, -1) {
 		// A name follows the previous entry's comma, or starts a line; the
 		// first may follow a label. Cut nowhere else: what's left of a name
 		// with a comma in it could pass for another name.
@@ -211,18 +354,31 @@ func parseSummary(text string) ([]Entry, error) {
 			skipped.WriteString(name[:i+1])
 			name = name[i+1:]
 		}
-		if loc := summaryLabelRe.FindStringIndex(name); loc != nil && len(entries) == 0 {
-			skipped.WriteString(name[:loc[1]])
-			name = name[loc[1]:]
+		if len(entries) == 0 {
+			if loc := summaryLabelRe.FindStringIndex(name); loc != nil {
+				skipped.WriteString(name[:loc[1]])
+				name = name[loc[1]:]
+			} else if loc := archiveTailRe.FindStringSubmatchIndex(name); loc != nil && loc[2] > 0 {
+				skipped.WriteString(name[:loc[2]])
+				name = name[loc[2]:]
+			}
 		}
-		name = strings.TrimSpace(strings.TrimLeft(name, ", \t"))
+		name = strings.TrimRightFunc(strings.TrimLeftFunc(name, isNameSep), unicode.IsSpace)
 		prev = m[1]
+		if !utf8.ValidString(name) {
+			return nil, fmt.Errorf("the export summary lists %q, which isn't UTF-8 text — save the summary as UTF-8 and try again", name)
+		}
 		if !ValidFilename(name) {
 			return nil, fmt.Errorf("the export summary lists %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
 		}
 		archive := strings.HasPrefix(name, "takeout-") && IsArchiveName(name)
+		if !archive && inventoryNameRe.MatchString(name) {
+			// Text the parser took for part of the name: a separator or a
+			// label it doesn't know.
+			return nil, fmt.Errorf("the export summary lists %q, which carryout can't tell from an archive name with other text stuck to it; please report this at https://github.com/jm2/carryout/issues with the text around it", name)
+		}
 		// Names that differ only in case are one file on Windows and macOS.
-		key := strings.ToLower(name)
+		key := foldCase(name)
 		if first, dup := seen[key]; dup {
 			if archive && first == name {
 				continue // Takeout's own names are unique: a second mention
@@ -232,7 +388,7 @@ func parseSummary(text string) ([]Entry, error) {
 		seen[key] = name
 		count, err := strconv.Atoi(text[m[2]:m[3]])
 		if err != nil {
-			count = -1
+			count = -1 // digits of another script
 		}
 		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: count, Unarchived: !archive})
 	}
@@ -240,32 +396,31 @@ func parseSummary(text string) ([]Entry, error) {
 	// unfinished name at the end.
 	rest := text[prev:]
 	line, _, _ := strings.Cut(rest, "\n")
-	if strings.Trim(line, " \t\r,") != "" || truncFragRe.MatchString(strings.TrimRight(rest, " \t\r\n,")) {
+	if strings.TrimFunc(line, isNameSep) != "" || truncFragRe.MatchString(strings.TrimRightFunc(rest, isNameSep)) {
 		return nil, errTruncatedPaste
 	}
 	skipped.WriteString(rest)
 	for _, name := range inventoryNameRe.FindAllString(skipped.String(), -1) {
-		if seen[strings.ToLower(name)] == "" {
+		if seen[foldCase(name)] == "" {
 			return nil, fmt.Errorf("the export summary lists %s without its download counter — part of the summary is missing; copy the whole summary again", name)
 		}
 	}
-	if endsInNoteFragment(rest) {
+	if note.endsInCut(rest) {
 		return nil, errTruncatedPaste
 	}
 	return entries, nil
 }
 
-// endsInNoteFragment reports whether s ends inside a download counter, as a
-// paste cut off after a name on its own line does.
-func endsInNoteFragment(s string) bool {
-	const note = "(Number of times already downloaded:"
-	s = strings.TrimRight(s, " \t\r\n")
-	open := strings.LastIndexByte(s, '(')
+// endsInCut reports whether s ends inside a download counter, as a paste
+// cut off after a name on its own line does.
+func (c *counter) endsInCut(s string) bool {
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	open := strings.LastIndexAny(s, "(（")
 	if open < 0 {
 		return false
 	}
 	frag := s[open:]
-	return strings.HasPrefix(note, frag) || noteFragRe.MatchString(frag)
+	return strings.HasPrefix(c.head, frag) || c.cut.MatchString(frag)
 }
 
 // parseNameList finds takeout-… archive names in text without per-file
@@ -280,7 +435,7 @@ func parseNameList(text string) ([]Entry, error) {
 	// outcome, so refuse loudly.
 	if len(locs) > 0 {
 		tail := text[locs[len(locs)-1][1]:]
-		if open := strings.LastIndex(tail, "("); open >= 0 && !strings.Contains(tail[open:], ")") {
+		if open := strings.LastIndexAny(tail, "(（"); open >= 0 && !strings.ContainsAny(tail[open:], ")）") {
 			return nil, errTruncatedPaste
 		}
 		if truncFragRe.MatchString(strings.TrimRight(tail, " \t\r\n,")) {
@@ -394,7 +549,7 @@ func GroupSummary(entries []Entry) string {
 	var order, unarchived []string
 	for _, e := range entries {
 		if e.Unarchived {
-			unarchived = append(unarchived, e.Filename)
+			unarchived = append(unarchived, strconv.Quote(e.Filename)) // a name may hold commas
 			continue
 		}
 		key := "ungrouped"

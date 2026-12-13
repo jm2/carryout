@@ -62,7 +62,9 @@ type fakeTakeout struct {
 	requests    map[int]int    // part -> total requests seen
 }
 
-var testPathRe = regexp.MustCompile(`/download/x-(\d+)\.[a-z.]+$`)
+// testPathRe takes the part number from the end of any name: files served
+// unarchived keep their own.
+var testPathRe = regexp.MustCompile(`/download/(?:x|[^/]+)-(\d+)\.[a-z.]+$`)
 
 func (s *fakeTakeout) handler(w http.ResponseWriter, r *http.Request) {
 	m := testPathRe.FindStringSubmatch(r.URL.Path)
@@ -115,7 +117,10 @@ func (s *fakeTakeout) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cd, ok := s.cdName[num]; ok {
-		w.Header().Set("Content-Disposition", `attachment; filename="`+cd+`"`)
+		if !strings.HasPrefix(cd, "attachment;") {
+			cd = `attachment; filename="` + cd + `"`
+		}
+		w.Header().Set("Content-Disposition", cd)
 	}
 	if h, ok := s.googHash[num]; ok {
 		w.Header().Set("X-Goog-Hash", h)
@@ -645,6 +650,39 @@ func TestUnarchivedFileDownloadsAndVerifiesBySize(t *testing.T) {
 			}
 			if !bytes.Equal(got, raw) || p.ExpectedSize != int64(len(raw)) {
 				t.Errorf("unarchived part: %d bytes on disk, expected size %d, want %d", len(got), p.ExpectedSize, len(raw))
+			}
+		})
+	}
+}
+
+func TestUnarchivedFileWithItsOwnName(t *testing.T) {
+	// Gmail's mailbox, as a Dutch page names it, and the same in Japanese:
+	// Google may give the name as it is or percent-encoded (RFC 5987).
+	for _, c := range []struct{ name, cd string }{
+		{"Alle e-mail, inclusief e-mails in de mappen _Spam_ en _Prullenbak_-002.mbox", ""},
+		{"すべてのメール-002.mbox", "attachment; filename=\"mail-002.mbox\"; filename*=UTF-8''%E3%81%99%E3%81%B9%E3%81%A6%E3%81%AE%E3%83%A1%E3%83%BC%E3%83%AB-002.mbox"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw := []byte("From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n")
+			env := unarchivedEnv(t, raw)
+			p := env.st.Part(2)
+			p.Filename = c.name
+			if err := env.st.Save(); err != nil {
+				t.Fatal(err)
+			}
+			env.fake.cdName[2] = c.name
+			if c.cd != "" {
+				env.fake.cdName[2] = c.cd
+			}
+			sum, err := New(env.tmpl, env.st, env.cookie, env.options(t)).Run(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sum.Done != 2 {
+				t.Fatalf("summary = %+v, want 2 done", sum)
+			}
+			if got, err := os.ReadFile(filepath.Join(env.dir, c.name)); err != nil || !bytes.Equal(got, raw) {
+				t.Errorf("%s on disk: %q, %v", c.name, got, err)
 			}
 		})
 	}
