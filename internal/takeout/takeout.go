@@ -266,8 +266,11 @@ func ParseInventory(text string) ([]Entry, error) {
 	// part after one.
 	for _, loc := range inventoryNameRe.FindAllStringIndex(plain, -1) {
 		if noteOpenRe.MatchString(plain[loc[1]:]) {
-			return nil, fmt.Errorf("the file list has a note after %s that carryout doesn't recognize as the export summary's download counter, so it can't tell which other names in it are files — and missing one would misnumber every later part. Copy the whole summary, counters included; if you did, please report this at https://github.com/jm2/carryout/issues with what the note says", plain[loc[0]:loc[1]])
+			return nil, errUnknownNote("after " + plain[loc[0]:loc[1]])
 		}
+	}
+	if line, ok := strayNote(plain); ok {
+		return nil, errUnknownNote(fmt.Sprintf("in %q", line))
 	}
 	return entries, nil
 }
@@ -285,6 +288,29 @@ var counterShapeRe = regexp.MustCompile(`^` + noteSpace + `*([(（][^()（）\n]
 // noteOpenRe matches the start of a note in brackets of any kind: "(",
 // "[", "【" and the rest of Unicode's opening punctuation.
 var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*\p{Ps}`)
+
+// strayNoteRe matches a filename extension followed by a note shaped like a
+// download counter, in brackets of any kind ("All mail-002.mbox [Downloads:
+// 0]"): a file whose counter carryout doesn't recognize. A heading or a
+// footer has no extension before its note; an extension has a letter, and
+// a date or a number ("13.12.2026 (Dateien: 2)") has none.
+var strayNoteRe = regexp.MustCompile(`\.\pN*\pL[\pL\pN]*` + noteSpace + `*\p{Ps}[^\p{Ps}\p{Pe}\n]*\pL[^\p{Ps}\p{Pe}\n]*?[:：]` + noteSpace + `*\p{Nd}+` + noteSpace + `*\p{Pe}`)
+
+// strayNote returns the line of text where strayNoteRe matches, if it does.
+func strayNote(text string) (string, bool) {
+	loc := strayNoteRe.FindStringIndex(text)
+	if loc == nil {
+		return "", false
+	}
+	start := strings.LastIndexByte(text[:loc[0]], '\n') + 1
+	return strings.TrimSpace(text[start:loc[1]]), true
+}
+
+// errUnknownNote refuses a list with a note, in what, that carryout doesn't
+// recognize as a download counter.
+func errUnknownNote(what string) error {
+	return fmt.Errorf("the file list has a note %s that carryout doesn't recognize as the export summary's download counter, so it can't tell which other names in it are files — and missing one would misnumber every later part. Copy the whole summary, counters included; if you did, please report this at https://github.com/jm2/carryout/issues with what the note says", what)
+}
 
 // englishCounter is the counter of an English page. It is known without an
 // archive name before it, for an export of files that are all unarchived.
@@ -350,6 +376,9 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 	var skipped strings.Builder     // the text that is in no entry
 	prev := 0
 	for _, m := range note.re.FindAllStringSubmatchIndex(text, -1) {
+		if err := gluedToCounter(text, prev, m[1]); err != nil {
+			return nil, err
+		}
 		// A name follows the previous entry's comma, or starts a line; the
 		// first may follow a label. Cut nowhere else: what's left of a name
 		// with a comma in it could pass for another name.
@@ -395,6 +424,9 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		}
 		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: count, Unarchived: !archive})
 	}
+	if err := gluedToCounter(text, prev, len(text)); err != nil {
+		return nil, err
+	}
 	// Anything left on the last entry's line is a partial entry, and so is an
 	// unfinished name at the end.
 	rest := text[prev:]
@@ -403,6 +435,11 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		return nil, errTruncatedPaste
 	}
 	skipped.WriteString(rest)
+	// A line in no entry is a heading, a footer or other text off the page,
+	// unless a file's name and a note shaped like a counter are on it.
+	if line, ok := strayNote(skipped.String()); ok {
+		return nil, errUnknownNote(fmt.Sprintf("in %q", line))
+	}
 	for _, name := range inventoryNameRe.FindAllString(skipped.String(), -1) {
 		if seen[foldCase(name)] == "" {
 			return nil, fmt.Errorf("the export summary lists %s without its download counter — part of the summary is missing; copy the whole summary again", name)
@@ -412,6 +449,21 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		return nil, errTruncatedPaste
 	}
 	return entries, nil
+}
+
+// gluedToCounter refuses text that runs on from the counter ending at prev,
+// up to end, with no separator or line break between: the counter was text
+// in a file's name ("report (…: 0)-002.iso"), and cutting the name there
+// would make two entries of one file.
+func gluedToCounter(text string, prev, end int) error {
+	if prev == 0 || prev == end {
+		return nil
+	}
+	if r, _ := utf8.DecodeRuneInString(text[prev:]); isNameSep(r) {
+		return nil
+	}
+	frag, _, _ := strings.Cut(text[prev:end], "\n")
+	return fmt.Errorf("the export summary has %q right after a download counter, with no comma or line break between, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", strings.TrimSpace(frag))
 }
 
 // trimName trims the separator before a name in the summary and the space

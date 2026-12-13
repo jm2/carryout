@@ -328,6 +328,11 @@ func TestParseInventoryOtherLanguages(t *testing.T) {
 			"写真：2026-001.iso（ダウンロード済みの回数：0）、takeout-x-1-002.zip（ダウンロード済みの回数：0）",
 			[]string{"写真：2026-001.iso", "takeout-x-1-002.zip"}, []int{0, 0},
 		},
+		// A count in a heading or a footer has no file's name before it.
+		"German, a heading and a footer with counts": {
+			"Herunterladbare Dateien (insgesamt: 2):\ntakeout-x-1-001.zip (Anzahl bisheriger Downloads: 0)\nAlle E-Mails-002.mbox (Anzahl bisheriger Downloads: 0)\nExport vom 13.12.2026 (Dateien: 2)\n",
+			[]string{"takeout-x-1-001.zip", "Alle E-Mails-002.mbox"}, []int{0, 0},
+		},
 		"full-width label and colon in the first name": {
 			"ファイル：写真：takeout-x-1-001.zip（ダウンロード済みの回数：0）",
 			[]string{"takeout-x-1-001.zip"}, []int{0},
@@ -358,11 +363,18 @@ func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
 		"counter without a colon":        {"takeout-x-1-001.zip (0 keer gedownload), Alle e-mail-002.mbox (1 keer gedownload)", "doesn't recognize"},
 		"counter in square brackets":     {"takeout-x-1-001.zip [Downloads: 0], All mail-002.mbox [Downloads: 0], takeout-x-1-003.zip [Downloads: 0]", "doesn't recognize"},
 		"counter in lenticular brackets": {"takeout-x-1-001.zip【ダウンロード回数：0】、すべてのメール-002.mbox【ダウンロード回数：0】", "doesn't recognize"},
-		"separator it doesn't know":      {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
-		"cut in a counter":               {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
-		"counter left open":              {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
-		"cut in a full-width note":       {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
-		"cut in the first note":          {"takeout-x-1-001.zip（ダウンロード", "cut off"},
+		// One file's note in a shape the others don't have: as page text
+		// off the summary, it would drop out.
+		"a note unlike the others": {"takeout-x-1-001.zip（ダウンロード済みの回数：0）\nAll mail-002.mbox [Downloads: 0]\ntakeout-x-1-003.zip（ダウンロード済みの回数：0）", `in "All mail-002.mbox [Downloads: 0]"`},
+		"a note in a plain list":   {"takeout-x-1-001.zip\nAll mail-002.mbox [Downloads: 0]\ntakeout-x-1-003.zip", `in "All mail-002.mbox [Downloads: 0]"`},
+		// Counter text in a name: cut there, one file would make two entries.
+		"counter text in a name":        {"takeout-x-1-001.zip（ダウンロード済みの回数：0）、report（ダウンロード済みの回数：0）-002.iso（ダウンロード済みの回数：0）、takeout-x-1-003.zip（ダウンロード済みの回数：0）", `"-002.iso（ダウンロード済みの回数：0）" right after a download counter`},
+		"counter text in the last name": {"takeout-x-1-001.zip（ダウンロード済みの回数：0）、report（ダウンロード済みの回数：0）-002.iso", `"-002.iso" right after a download counter`},
+		"separator it doesn't know":     {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
+		"cut in a counter":              {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
+		"counter left open":             {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
+		"cut in a full-width note":      {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
+		"cut in the first note":         {"takeout-x-1-001.zip（ダウンロード", "cut off"},
 		// a summary saved in Windows-1252, or by Windows PowerShell's ">" (UTF-16)
 		"not UTF-8":           {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
 		"not UTF-8, label":    {"takeout-x-1-001.zip (T\xe9l\xe9chargements : 0), takeout-x-1-002.zip (T\xe9l\xe9chargements : 0)", "isn't UTF-8"},
