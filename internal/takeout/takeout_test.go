@@ -322,6 +322,16 @@ func TestParseInventoryOtherLanguages(t *testing.T) {
 			"\uFEFF" + counted("disk-001.iso") + ", " + counted("takeout-x-1-001.zip"),
 			[]string{"disk-001.iso", "takeout-x-1-001.zip"}, []int{0, 0},
 		},
+		// A full-width colon needs no space to end a label, but a name may
+		// hold one: it's a label only before an archive name, which can't.
+		"full-width colon in the first name": {
+			"写真：2026-001.iso（ダウンロード済みの回数：0）、takeout-x-1-002.zip（ダウンロード済みの回数：0）",
+			[]string{"写真：2026-001.iso", "takeout-x-1-002.zip"}, []int{0, 0},
+		},
+		"full-width label and colon in the first name": {
+			"ファイル：写真：takeout-x-1-001.zip（ダウンロード済みの回数：0）",
+			[]string{"takeout-x-1-001.zip"}, []int{0},
+		},
 	} {
 		entries, err := ParseInventory(c.text)
 		if err != nil {
@@ -345,12 +355,14 @@ func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
 	for label, c := range map[string]struct{ text, want string }{
 		// Without a colon, the note isn't recognizably a counter: read as a
 		// plain list, the summary would lose the mailbox.
-		"counter without a colon":   {"takeout-x-1-001.zip (0 keer gedownload), Alle e-mail-002.mbox (1 keer gedownload)", "doesn't recognize"},
-		"separator it doesn't know": {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
-		"cut in a counter":          {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
-		"counter left open":         {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
-		"cut in a full-width note":  {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
-		"cut in the first note":     {"takeout-x-1-001.zip（ダウンロード", "cut off"},
+		"counter without a colon":        {"takeout-x-1-001.zip (0 keer gedownload), Alle e-mail-002.mbox (1 keer gedownload)", "doesn't recognize"},
+		"counter in square brackets":     {"takeout-x-1-001.zip [Downloads: 0], All mail-002.mbox [Downloads: 0], takeout-x-1-003.zip [Downloads: 0]", "doesn't recognize"},
+		"counter in lenticular brackets": {"takeout-x-1-001.zip【ダウンロード回数：0】、すべてのメール-002.mbox【ダウンロード回数：0】", "doesn't recognize"},
+		"separator it doesn't know":      {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip"`},
+		"cut in a counter":               {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
+		"counter left open":              {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
+		"cut in a full-width note":       {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
+		"cut in the first note":          {"takeout-x-1-001.zip（ダウンロード", "cut off"},
 		// a summary saved in Windows-1252, or by Windows PowerShell's ">" (UTF-16)
 		"not UTF-8":           {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
 		"not UTF-8, label":    {"takeout-x-1-001.zip (T\xe9l\xe9chargements : 0), takeout-x-1-002.zip (T\xe9l\xe9chargements : 0)", "isn't UTF-8"},

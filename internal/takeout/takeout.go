@@ -58,9 +58,15 @@ var archiveNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:tgz|tar
 var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?:tgz|tar\.gz|zip|tbz|mbox)`)
 
 // summaryLabelRe matches the label the first entry may follow ("Downloadable
-// Zips: ", "ダウンロード可能なファイル："). An ASCII colon with no space after it
-// is part of a name (a time, say); a full-width one needs none.
-var summaryLabelRe = regexp.MustCompile(`^.*(?::\s+|：\s*)`)
+// Zips: "). An ASCII colon with no space after it is part of a name (a time,
+// say).
+var summaryLabelRe = regexp.MustCompile(`^.*:\s+`)
+
+// wideLabelRe matches a label that ends in a full-width colon, which needs
+// no space after it ("ダウンロード可能なファイル："). A file's own name may hold
+// one too ("写真：2026-001.iso"), so it marks a label only before an archive
+// name, which can't.
+var wideLabelRe = regexp.MustCompile(`^.*：\s*`)
 
 // htmlMarkupRe recognizes a saved page. Tags are stripped only then: in
 // plain text, '<' and '>' may belong to a filename.
@@ -276,8 +282,9 @@ const noteSpace = `[\s\p{Z}\x{85}]`
 // gedownload: 3)", "（ダウンロード回数：3）"). Group 1 is the note up to its count.
 var counterShapeRe = regexp.MustCompile(`^` + noteSpace + `*([(（][^()（）\n]*\pL[^()（）\n]*?[:：])` + noteSpace + `*\p{Nd}+` + noteSpace + `*[)）]`)
 
-// noteOpenRe matches the start of any parenthesized note.
-var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*[(（]`)
+// noteOpenRe matches the start of a note in brackets of any kind: "(",
+// "[", "【" and the rest of Unicode's opening punctuation.
+var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*\p{Ps}`)
 
 // englishCounter is the counter of an English page. It is known without an
 // archive name before it, for an export of files that are all unarchived.
@@ -351,16 +358,23 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 			skipped.WriteString(name[:i+1])
 			name = name[i+1:]
 		}
-		if loc := summaryLabelRe.FindStringIndex(name); loc != nil && len(entries) == 0 {
-			skipped.WriteString(name[:loc[1]])
-			name = name[loc[1]:]
+		if len(entries) == 0 {
+			cut := 0
+			if loc := summaryLabelRe.FindStringIndex(name); loc != nil {
+				cut = loc[1]
+			}
+			if loc := wideLabelRe.FindStringIndex(name[cut:]); loc != nil && isTakeoutArchive(trimName(name[cut+loc[1]:])) {
+				cut += loc[1]
+			}
+			skipped.WriteString(name[:cut])
+			name = name[cut:]
 		}
-		name = strings.TrimRightFunc(strings.TrimLeftFunc(name, isNameSep), unicode.IsSpace)
+		name = trimName(name)
 		prev = m[1]
 		if !ValidFilename(name) {
 			return nil, fmt.Errorf("the export summary lists %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
 		}
-		archive := strings.HasPrefix(name, "takeout-") && IsArchiveName(name)
+		archive := isTakeoutArchive(name)
 		if !archive && inventoryNameRe.MatchString(name) {
 			// Text the parser took for part of the name: a separator or a
 			// label it doesn't know.
@@ -398,6 +412,17 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		return nil, errTruncatedPaste
 	}
 	return entries, nil
+}
+
+// trimName trims the separator before a name in the summary and the space
+// after it.
+func trimName(s string) string {
+	return strings.TrimRightFunc(strings.TrimLeftFunc(s, isNameSep), unicode.IsSpace)
+}
+
+// isTakeoutArchive reports whether name is one of Takeout's own archives.
+func isTakeoutArchive(name string) bool {
+	return strings.HasPrefix(name, "takeout-") && IsArchiveName(name)
 }
 
 // endsInCut reports whether s ends inside a download counter, as a paste
