@@ -381,20 +381,9 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 	seen := make(map[string]string) // foldCase(name) -> name
 	var skipped strings.Builder     // the text that is in no entry
 	prev := 0
-	spaced := ""    // an entry parted from the counter before it by space alone
-	parted := false // whether one is parted by a separator mark or a line break
 	for _, m := range note.re.FindAllStringSubmatchIndex(text, -1) {
-		if prev > 0 {
-			switch boundaryAfter(text[prev:m[1]]) {
-			case boundaryNone:
-				return nil, errCounterInName(text[prev:m[1]])
-			case boundarySpace:
-				if spaced == "" {
-					spaced = text[prev:m[1]]
-				}
-			default:
-				parted = true
-			}
+		if prev > 0 && !separated(text[prev:m[1]]) {
+			return nil, errCounterInName(text[prev:m[1]])
 		}
 		// A name follows the previous entry's comma, or starts a line; the
 		// first may follow a label. Cut nowhere else: what's left of a name
@@ -441,11 +430,7 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 		}
 		entries = append(entries, Entry{Filename: name, Index: -1, Downloaded: count, Unarchived: !archive})
 	}
-	if spaced != "" && parted {
-		frag, _, _ := strings.Cut(strings.TrimSpace(spaced), "\n")
-		return nil, fmt.Errorf("the export summary has %q after a download counter with only a space between them, where its other entries are parted by a comma or a line break, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", frag)
-	}
-	if prev > 0 && boundaryAfter(text[prev:]) == boundaryNone {
+	if prev > 0 && !separated(text[prev:]) {
 		return nil, errCounterInName(text[prev:])
 	}
 	// Anything left on the last entry's line is a partial entry, and so is an
@@ -472,32 +457,16 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 	return entries, nil
 }
 
-// boundary is what follows a counter. A counter ends an entry only where
-// a separator follows it; text glued on is part of a name that holds counter
-// text ("report (…: 0)-002.iso"), and cutting it there would make two
+// separated reports whether s, the text after a counter, parts it from what
+// follows: a separator mark such as a comma, or a line break, after any
+// space, or nothing more. Anything else is part of a name that holds counter
+// text ("report (…: 0)-002.iso", "report (…: 0) copy-002.iso"), or a list
+// parted in a way carryout doesn't know; cutting it there would make two
 // entries of one file.
-type boundary int
-
-const (
-	boundaryNone  boundary = iota // text glued on
-	boundarySpace                 // space alone, then text: a list parted by spaces, or a name
-	boundaryMark                  // a separator mark, such as a comma
-	boundaryLine                  // a line break, or the end
-)
-
-// boundaryAfter classifies s, the text that follows a counter.
-func boundaryAfter(s string) boundary {
+func separated(s string) bool {
 	t := strings.TrimLeftFunc(s, isHorizontalSpace)
 	r, _ := utf8.DecodeRuneInString(t)
-	switch {
-	case t == "" || isLineBreak(r):
-		return boundaryLine
-	case isNameSep(r):
-		return boundaryMark
-	case len(t) < len(s):
-		return boundarySpace
-	}
-	return boundaryNone
+	return t == "" || isNameSep(r)
 }
 
 func isLineBreak(r rune) bool {
@@ -512,10 +481,10 @@ func isHorizontalSpace(r rune) bool {
 	return unicode.IsSpace(r) && !isLineBreak(r)
 }
 
-// errCounterInName refuses frag, text glued on to a counter.
+// errCounterInName refuses frag, which follows a counter unseparated.
 func errCounterInName(frag string) error {
-	frag, _, _ = strings.Cut(frag, "\n")
-	return fmt.Errorf("the export summary has %q right after a download counter, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter; please report this at https://github.com/jm2/carryout/issues with the text around it", strings.TrimSpace(frag))
+	frag, _, _ = strings.Cut(strings.TrimSpace(frag), "\n")
+	return fmt.Errorf("the export summary has %q right after a download counter, with no comma or line break between them, so carryout can't tell where one name ends and the next begins — a name may hold text that looks like a counter, or the page may part its entries in a way carryout doesn't know; please report this at https://github.com/jm2/carryout/issues with the text around it", frag)
 }
 
 // trimName trims the separator before a name in the summary and the space
