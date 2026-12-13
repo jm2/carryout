@@ -72,9 +72,9 @@ var wideLabelRe = regexp.MustCompile(`^.*：\s*`)
 // plain text, '<' and '>' may belong to a filename.
 var htmlMarkupRe = regexp.MustCompile(`(?i)<(?:!doctype\s|/?(?:html|head|body|div|span|p|a|b|i|em|strong|li|ul|ol|table|tbody|tr|td|th|br|h[1-6])(?:\s[^<>]*)?/?>)`)
 
-// htmlRawRe matches the parts of a saved page that aren't its text: a
-// script, a stylesheet (".a{margin:0}" would pass for a note on a file) and
-// a comment.
+// htmlRawRe matches the parts of a saved page that aren't on it: a script,
+// a stylesheet (".a{margin:0}" would pass for a note on a file) and a
+// comment.
 var htmlRawRe = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<!--.*?-->`)
 
 // htmlTagRe matches the tags of a saved page.
@@ -256,7 +256,10 @@ func ParseInventory(text string) ([]Entry, error) {
 	text = strings.TrimPrefix(text, "\uFEFF") // a byte-order mark from the editor that saved the file
 	plain := text
 	if htmlMarkupRe.MatchString(text) {
-		plain = html.UnescapeString(htmlTagRe.ReplaceAllString(htmlRawRe.ReplaceAllString(text, "\n"), "\n"))
+		// A name in a script or a comment isn't on the page. One in a tag,
+		// such as a link's, is: a plain list is read with the tags kept.
+		text = htmlRawRe.ReplaceAllString(text, "\n")
+		plain = html.UnescapeString(htmlTagRe.ReplaceAllString(text, "\n"))
 	}
 	if note := findCounter(plain); note != nil {
 		return parseSummary(plain, note)
@@ -300,7 +303,7 @@ var noteOpenRe = regexp.MustCompile(`^` + noteSpace + `*\p{Ps}`)
 // doesn't recognize. A heading or a footer has no extension before its note;
 // an extension has a letter, and a date or a number ("13.12.2026 (Dateien:
 // 2)") has none.
-var strayNoteRe = regexp.MustCompile(`\.\pN*\pL[\pL\pN_-]*` + noteSpace + `*\p{Ps}[^\p{Ps}\p{Pe}\n]*\pL[^\p{Ps}\p{Pe}\n]*?[:：]` + noteSpace + `*\p{Nd}+` + noteSpace + `*\p{Pe}`)
+var strayNoteRe = regexp.MustCompile(`\.\pN*\pL[\pL\pM\pN_-]*` + noteSpace + `*\p{Ps}[^\p{Ps}\p{Pe}\n]*\pL[^\p{Ps}\p{Pe}\n]*?[:：]` + noteSpace + `*\p{Nd}+` + noteSpace + `*\p{Pe}`)
 
 // strayNote returns the line of text where strayNoteRe matches, if it does.
 func strayNote(text string) (string, bool) {

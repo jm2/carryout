@@ -375,6 +375,7 @@ func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
 		"counter text and a space in a name":  {"takeout-x-1-001.zip（回数：0）、report（回数：0） copy-002.iso（回数：0）、takeout-x-1-003.zip（回数：0）", `"copy-002.iso（回数：0）" right after a download counter`},
 		"spaces alone between":                {counted("takeout-x-1-001.zip") + " " + counted("disk-002.iso"), `"disk-002.iso (Number of times already downloaded: 0)" right after a download counter`},
 		"a note after a hyphenated extension": {"takeout-x-1-001.zip (Downloads: 0)\nmail-002.mbox-backup [Downloads: 0]\ntakeout-x-1-003.zip (Downloads: 0)", `in "mail-002.mbox-backup [Downloads: 0]"`},
+		"a note after a decomposed extension": {"takeout-x-1-001.zip (Downloads: 0)\nmail-002.re\u0301sume\u0301 [Downloads: 0]\ntakeout-x-1-003.zip (Downloads: 0)", "in \"mail-002.re\u0301sume\u0301 [Downloads: 0]\""},
 		"separator it doesn't know":           {one + " · takeout-x-1-002.zip (Aantal keer al gedownload: 0)", `"· takeout-x-1-002.zip (Aantal keer al gedownload: 0)" right after a download counter`},
 		"cut in a counter":                    {one + "\nAlle e-mail-002.mbox (Aantal ke", "cut off"},
 		"counter left open":                   {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
@@ -583,6 +584,12 @@ func TestParseInventoryPlainListEdges(t *testing.T) {
 	entries, err := ParseInventory("<html><head><style>.a{margin:0}</style></head><body><p>takeout-x-1-001.zip</p><p>takeout-x-1-002.zip</p></body></html>")
 	if err != nil || len(entries) != 2 {
 		t.Errorf("saved page with a style: entries = %+v, err = %v", entries, err)
+	}
+	// A name in a script or a comment isn't on the page: counted, it would
+	// shift every part after it. One in a link is.
+	entries, err = ParseInventory(`<html><head><script>var f="takeout-x-1-998.zip";</script></head><body><!-- takeout-x-1-999.zip --><p>takeout-x-1-001.zip</p><p><a href="/d/takeout-x-1-002.zip">Download</a></p></body></html>`)
+	if err != nil || len(entries) != 2 || entries[0].Filename != "takeout-x-1-001.zip" || entries[1].Filename != "takeout-x-1-002.zip" {
+		t.Errorf("saved page with names in a script, a comment and a link: entries = %+v, err = %v", entries, err)
 	}
 	// A name carryout can't save is refused, not skipped: skipping it would
 	// misnumber every later part.
