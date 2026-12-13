@@ -8,7 +8,9 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,4 +280,42 @@ func LoadCookie(dir string) (string, error) {
 		return "", fmt.Errorf("%s is empty — run `carryout auth`", CookiePath(dir))
 	}
 	return c, nil
+}
+
+// CheckNames makes sure the file system under dir can hold every one of names
+// as a file of its own. Two names can be one file there even when they differ
+// as text: in case on Windows and macOS, in Unicode normalization (é as one
+// character or as e and an accent) on macOS. The check asks the file system
+// itself, by creating each name, empty, in a scratch directory under dir that
+// it then removes. It also catches a name the file system refuses.
+func CheckNames(dir string, names []string) error {
+	scratch, err := os.MkdirTemp(dir, ".carryout-names-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	for i, name := range names {
+		path := filepath.Join(scratch, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			this, other := fmt.Sprintf("%q", name), "another file of the export"
+			if fi, err := os.Stat(path); err == nil {
+				for _, prev := range names[:i] {
+					if pi, err := os.Stat(filepath.Join(scratch, prev)); err == nil && os.SameFile(fi, pi) {
+						other = fmt.Sprintf("%q", prev)
+						if other == this { // spelled differently, displayed the same
+							this, other = fmt.Sprintf("%+q", name), fmt.Sprintf("%+q", prev)
+						}
+						break
+					}
+				}
+			}
+			return fmt.Errorf("%s and %s are one file in %s — the file system there doesn't tell their names apart, so carryout can't save both; download into a directory on one that does", this, other, dir)
+		}
+		if err != nil {
+			return fmt.Errorf("can't save a file named %q in %s: %w", name, dir, err)
+		}
+		f.Close()
+	}
+	return nil
 }

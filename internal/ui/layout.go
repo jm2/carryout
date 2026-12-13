@@ -54,8 +54,7 @@ var wideRunes = [...][2]rune{
 	{0x2B50, 0x2B50},   // ⭐
 	{0x2B55, 0x2B55},   // ⭕
 	{0x2E80, 0x303E},   // CJK radicals, symbols and punctuation
-	{0x3041, 0x4DBF},   // kana, Bopomofo, Hangul jamo, CJK extension A
-	{0x4E00, 0xA4CF},   // CJK ideographs, Yi
+	{0x3041, 0xA4CF},   // kana, Bopomofo, Hangul jamo, CJK ideographs, Yijing, Yi
 	{0xA960, 0xA97F},   // Hangul initial consonants
 	{0xAC00, 0xD7A3},   // Hangul syllables
 	{0xF900, 0xFAFF},   // CJK compatibility ideographs
@@ -65,6 +64,7 @@ var wideRunes = [...][2]rune{
 	{0xFFE0, 0xFFE6},   // fullwidth signs
 	{0x16FE0, 0x18DFF}, // Tangut, Khitan
 	{0x1AFF0, 0x1B2FF}, // kana supplements, Nüshu
+	{0x1D300, 0x1D376}, // Tai Xuan Jing, counting rods
 	{0x1F000, 0x1FAFF}, // emoji and other pictographs
 	{0x20000, 0x3FFFD}, // CJK extensions
 }

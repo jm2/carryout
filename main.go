@@ -226,6 +226,14 @@ takeout-download…usercontent.google.com), then press Enter on a blank line:`)
 		}
 	}
 
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Filename
+	}
+	if err := state.CheckNames(*dir, names); err != nil {
+		return err
+	}
+
 	st := state.New(*dir)
 	st.CapturedURL = capturedURL
 	st.JobID = tmpl.JobID

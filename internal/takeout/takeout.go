@@ -58,12 +58,9 @@ var archiveNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:tgz|tar
 var inventoryNameRe = regexp.MustCompile(`takeout-[A-Za-z0-9]+[A-Za-z0-9_-]*\.(?:tgz|tar\.gz|zip|tbz|mbox)`)
 
 // summaryLabelRe matches the label the first entry may follow ("Downloadable
-// Zips: "). A colon with no space after it is part of a name (a time, say).
-var summaryLabelRe = regexp.MustCompile(`^.*:\s+`)
-
-// archiveTailRe finds a Takeout archive name at the end of the first entry,
-// after a label whose punctuation summaryLabelRe doesn't know.
-var archiveTailRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(` + inventoryNameRe.String() + `)$`)
+// Zips: ", "ダウンロード可能なファイル："). An ASCII colon with no space after it
+// is part of a name (a time, say); a full-width one needs none.
+var summaryLabelRe = regexp.MustCompile(`^.*(?::\s+|：\s*)`)
 
 // htmlMarkupRe recognizes a saved page. Tags are stripped only then: in
 // plain text, '<' and '>' may belong to a filename.
@@ -242,6 +239,9 @@ var errTruncatedPaste = errors.New("the paste ends mid-entry — it was almost c
 // Takeout page (the export summary, a saved page, or a plain list of names).
 // A repeated mention of an archive keeps the first one's position.
 func ParseInventory(text string) ([]Entry, error) {
+	if !utf8.ValidString(text) {
+		return nil, errors.New("the file list isn't UTF-8 text — save it as UTF-8 and try again (in Windows PowerShell: Get-Clipboard | Out-File -Encoding utf8 manifest.txt)")
+	}
 	text = strings.TrimPrefix(text, "\uFEFF") // a byte-order mark from the editor that saved the file
 	plain := text
 	if htmlMarkupRe.MatchString(text) {
@@ -295,18 +295,15 @@ type counter struct {
 // parenthesis and a label. Spacing may vary from note to note. Nil means
 // head can't be made a pattern.
 func newCounter(head string) *counter {
-	// A pattern must be UTF-8. Each byte that isn't becomes U+FFFD, which
-	// matches it in the text.
-	runes := string([]rune(head))
-	_, size := utf8.DecodeRuneInString(runes)
+	_, size := utf8.DecodeRuneInString(head)
 	var label strings.Builder
-	for i, w := range strings.Fields(runes[size:]) {
+	for i, w := range strings.Fields(head[size:]) {
 		if i > 0 {
 			label.WriteString(noteSpace + "+")
 		}
 		label.WriteString(regexp.QuoteMeta(w))
 	}
-	note := regexp.QuoteMeta(runes[:size]) + noteSpace + "*" + label.String() + noteSpace + "*"
+	note := regexp.QuoteMeta(head[:size]) + noteSpace + "*" + label.String() + noteSpace + "*"
 	re, err := regexp.Compile(note + `(\p{Nd}+)` + noteSpace + `*[)）]`)
 	if err != nil {
 		return nil
@@ -354,20 +351,12 @@ func parseSummary(text string, note *counter) ([]Entry, error) {
 			skipped.WriteString(name[:i+1])
 			name = name[i+1:]
 		}
-		if len(entries) == 0 {
-			if loc := summaryLabelRe.FindStringIndex(name); loc != nil {
-				skipped.WriteString(name[:loc[1]])
-				name = name[loc[1]:]
-			} else if loc := archiveTailRe.FindStringSubmatchIndex(name); loc != nil && loc[2] > 0 {
-				skipped.WriteString(name[:loc[2]])
-				name = name[loc[2]:]
-			}
+		if loc := summaryLabelRe.FindStringIndex(name); loc != nil && len(entries) == 0 {
+			skipped.WriteString(name[:loc[1]])
+			name = name[loc[1]:]
 		}
 		name = strings.TrimRightFunc(strings.TrimLeftFunc(name, isNameSep), unicode.IsSpace)
 		prev = m[1]
-		if !utf8.ValidString(name) {
-			return nil, fmt.Errorf("the export summary lists %q, which isn't UTF-8 text — save the summary as UTF-8 and try again", name)
-		}
 		if !ValidFilename(name) {
 			return nil, fmt.Errorf("the export summary lists %q, which carryout can't save under that name — and skipping it would misnumber every later part", name)
 		}

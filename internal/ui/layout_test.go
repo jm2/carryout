@@ -159,6 +159,8 @@ func TestCells(t *testing.T) {
 		"\U0001F600":        2,
 		"❤\ufe0f":           3, // errs wide: some terminals give it two cells, some three
 		"a\u200db":          2,
+		"\u4dc0.mbox":       7, // Yijing hexagrams are wide since Unicode 16
+		"\U0001D360":        2,
 	} {
 		if got := cells(s); got != want {
 			t.Errorf("cells(%q) = %d, want %d", s, got, want)

@@ -351,8 +351,11 @@ func TestParseInventoryRefusesUnreadableLocalizedSummary(t *testing.T) {
 		"counter left open":         {one + "\nAlle e-mail-002.mbox (Aantal keer al gedownload: 3", "cut off"},
 		"cut in a full-width note":  {"takeout-x-1-001.zip（ダウンロード済みの回数：1）\nすべてのメール-002.mbox（ダウンロード", "cut off"},
 		"cut in the first note":     {"takeout-x-1-001.zip（ダウンロード", "cut off"},
-		// a summary saved in Windows-1252 rather than UTF-8
-		"not UTF-8": {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
+		// a summary saved in Windows-1252, or by Windows PowerShell's ">" (UTF-16)
+		"not UTF-8":           {"takeout-x-1-001.zip (Nombre de t\xe9l\xe9chargements : 0), Caf\xe9-002.iso (Nombre de t\xe9l\xe9chargements : 0)", "isn't UTF-8"},
+		"not UTF-8, label":    {"takeout-x-1-001.zip (T\xe9l\xe9chargements : 0), takeout-x-1-002.zip (T\xe9l\xe9chargements : 0)", "isn't UTF-8"},
+		"UTF-16":              {"\xff\xfet\x00a\x00k\x00e\x00o\x00u\x00t\x00", "isn't UTF-8"},
+		"label with no colon": {"Backup takeout-x-1-001.zip (Aantal keer al gedownload: 0)", `"Backup takeout-x-1-001.zip"`},
 	} {
 		if entries, err := ParseInventory(c.text); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: entries = %+v, err = %v, want an error with %q", label, entries, err, c.want)
