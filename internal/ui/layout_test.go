@@ -14,6 +14,9 @@ var layoutParts = []fetch.ActivePart{
 	{Num: 7, Filename: strings.Repeat("very-long-name-", 4) + "-001.tgz", Cur: 0, Expected: 0}, // unknown length
 	{Num: 142, Filename: "x-001.tgz", Cur: 53_687_091_200, Expected: 53_687_091_200},           // 100%
 	{Num: 1, Filename: "takeout-20260818T182058Z-8-010.tgz", Cur: 1, Expected: 7_000_000_000_000},
+	// files Takeout serves unarchived keep their own names, in any script
+	{Num: 3, Filename: "すべてのメール（迷惑メールとゴミ箱のメールを含む）-002.mbox", Cur: 1 << 30, Expected: 1 << 34},
+	{Num: 9, Filename: "Cafe\u0301 \U0001F468\u200d\U0001F469\u200d\U0001F467 ❤\ufe0f vacation-003.mp4", Cur: 1 << 20, Expected: 1 << 32},
 }
 
 var layoutSnap = fetch.Snapshot{
@@ -145,6 +148,43 @@ func TestEllipsizeKeepsDistinguishingTail(t *testing.T) {
 	}
 }
 
+func TestCells(t *testing.T) {
+	for s, want := range map[string]int{
+		"takeout-x-001.tgz": 17,
+		"█░─…":              4,
+		"すべてのメール":           14,
+		"ｆｕｌｌ":              8,
+		"한국어":               6,
+		"Cafe\u0301":        4, // a combining accent takes no cell
+		"\U0001F600":        2,
+		"❤\ufe0f":           3, // errs wide: some terminals give it two cells, some three
+		"a\u200db":          2,
+		"\u4dc0.mbox":       7, // Yijing hexagrams are wide since Unicode 16
+		"\U0001D360":        2,
+	} {
+		if got := cells(s); got != want {
+			t.Errorf("cells(%q) = %d, want %d", s, got, want)
+		}
+	}
+}
+
+func TestEllipsizeWideNames(t *testing.T) {
+	name := "すべてのメール（迷惑メールとゴミ箱のメールを含む）-002.mbox"
+	for max := 5; max <= cells(name); max++ {
+		got := ellipsize(name, max)
+		if cells(got) > max {
+			t.Errorf("ellipsize(%d) overran: %q (%d cells)", max, got, cells(got))
+		}
+	}
+	if got := ellipsize(name, 20); !strings.HasSuffix(got, "-002.mbox") {
+		t.Errorf("tail not preserved: %q", got)
+	}
+	// no mark is left without its letter
+	if got := ellipsize("abcdefghije\u0301xyz.iso", 12); strings.Contains(got, "…\u0301") {
+		t.Errorf("ellipsize split a letter from its accent: %q", got)
+	}
+}
+
 func TestBar(t *testing.T) {
 	if got := bar(0.5, 10); got != "█████░░░░░" {
 		t.Errorf("bar(0.5,10) = %q", got)
@@ -167,6 +207,11 @@ func TestFitHardClamp(t *testing.T) {
 	}
 	if fit("ok", 20) != "ok" {
 		t.Error("fit must not touch fitting strings")
+	}
+	for usable := 1; usable < 12; usable++ {
+		if got := fit("すべてのメール-002.mbox", usable); cells(got) > usable {
+			t.Errorf("fit(%d) = %q (%d cells)", usable, got, cells(got))
+		}
 	}
 }
 

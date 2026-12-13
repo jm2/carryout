@@ -5,17 +5,69 @@ package ui
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 
 	"github.com/jm2/carryout/internal/fetch"
 )
 
-// cells returns the display width of s in terminal cells. Inputs are either
-// validated-ASCII Takeout filenames (takeout.ValidFilename forbids anything
-// else) or strings assembled here from single-cell glyphs ('█', '░', '─',
-// '…'), so rune count equals cell count. No combining or double-width
-// handling — if the filename charset ever widens, this is the tripwire.
-func cells(s string) int { return utf8.RuneCountInString(s) }
+// cells returns the display width of s in terminal cells. Filenames may be
+// in any script (takeout.ValidFilename keeps out only control and
+// formatting characters), so a rune isn't a cell.
+func cells(s string) int {
+	n := 0
+	for _, r := range s {
+		n += runeCells(r)
+	}
+	return n
+}
+
+// runeCells is the width of r in terminal cells: none for a combining mark
+// or other zero-width character, two for an East Asian wide or fullwidth
+// character or an emoji, one otherwise. Where terminals disagree it errs
+// wide, which can leave a line short of the edge but never wrap it.
+func runeCells(r rune) int {
+	switch {
+	case r == '\uFE0F':
+		return 1 // emoji presentation: widens the symbol before it
+	case unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf), 0x1160 <= r && r <= 0x11FF:
+		return 0 // the latter are Hangul vowels and finals, which join the syllable
+	}
+	for _, w := range wideRunes {
+		if r < w[0] {
+			break
+		}
+		if r <= w[1] {
+			return 2
+		}
+	}
+	return 1
+}
+
+// wideRunes lists, in order, the ranges of characters terminals show two
+// cells wide. The symbol and emoji blocks are taken whole.
+var wideRunes = [...][2]rune{
+	{0x1100, 0x115F},   // Hangul initial consonants
+	{0x2300, 0x23FF},   // Miscellaneous Technical (⌚, ⏳)
+	{0x25FD, 0x25FE},   // ◽◾
+	{0x2600, 0x27BF},   // Miscellaneous Symbols, Dingbats
+	{0x2B1B, 0x2B1C},   // ⬛⬜
+	{0x2B50, 0x2B50},   // ⭐
+	{0x2B55, 0x2B55},   // ⭕
+	{0x2E80, 0x303E},   // CJK radicals, symbols and punctuation
+	{0x3041, 0xA4CF},   // kana, Bopomofo, Hangul jamo, CJK ideographs, Yijing, Yi
+	{0xA960, 0xA97F},   // Hangul initial consonants
+	{0xAC00, 0xD7A3},   // Hangul syllables
+	{0xF900, 0xFAFF},   // CJK compatibility ideographs
+	{0xFE10, 0xFE19},   // vertical forms
+	{0xFE30, 0xFE6F},   // CJK compatibility and small forms
+	{0xFF00, 0xFF60},   // fullwidth forms
+	{0xFFE0, 0xFFE6},   // fullwidth signs
+	{0x16FE0, 0x18DFF}, // Tangut, Khitan
+	{0x1AFF0, 0x1B2FF}, // kana supplements, Nüshu
+	{0x1D300, 0x1D376}, // Tai Xuan Jing, counting rods
+	{0x1F000, 0x1FAFF}, // emoji and other pictographs
+	{0x20000, 0x3FFFD}, // CJK extensions
+}
 
 const (
 	barMax  = 30
@@ -54,8 +106,24 @@ func ellipsize(name string, max int) string {
 	}
 	r := []rune(name)
 	tail := (max - 1) * 2 / 3
-	head := max - 1 - tail
-	return string(r[:head]) + "…" + string(r[len(r)-tail:])
+	h := prefixRunes(r, max-1-tail)
+	t := len(r)
+	for w := 0; t > h && w+runeCells(r[t-1]) <= tail; t-- {
+		w += runeCells(r[t-1])
+	}
+	for t < len(r) && runeCells(r[t]) == 0 {
+		t++ // a mark whose letter didn't fit
+	}
+	return string(r[:h]) + "…" + string(r[t:])
+}
+
+// prefixRunes returns how many of r's leading runes fit in width cells.
+func prefixRunes(r []rune, width int) int {
+	n := 0
+	for w := 0; n < len(r) && w+runeCells(r[n]) <= width; n++ {
+		w += runeCells(r[n])
+	}
+	return n
 }
 
 // fit is the single place the never-wrap guarantee is enforced: every
@@ -69,7 +137,7 @@ func fit(s string, usable int) string {
 		return ""
 	}
 	r := []rune(s)
-	return string(r[:usable-1]) + "…"
+	return string(r[:prefixRunes(r, usable-1)]) + "…"
 }
 
 // flex shrinks the variable elements of a row (bar, then filename) in the

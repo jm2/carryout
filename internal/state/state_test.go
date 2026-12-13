@@ -198,3 +198,43 @@ func TestLoadMissing(t *testing.T) {
 		t.Error("expected error for missing cookie file")
 	}
 }
+
+func TestCheckNames(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckNames(dir, []string{"a-001.iso", "All mail, Spam-002.mbox", "すべてのメール-003.mbox"}); err != nil {
+		t.Fatal(err)
+	}
+	// The scratch directory is gone.
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("left behind: %v", ents)
+	}
+	// Names this file system takes for one file. A repeat stands in for
+	// what case- or normalization-insensitive file systems do.
+	names := []string{"a-001.iso", "Cafe\u0301-002.mov", "b-003.iso", "Cafe\u0301-002.mov"}
+	if err := CheckNames(dir, names); err == nil || !strings.Contains(err.Error(), `"Cafe\u0301-002.mov" and "Cafe\u0301-002.mov" are one file`) {
+		// names that display the same are shown escaped
+		t.Errorf("err = %v", err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("left behind after a refusal: %v", ents)
+	}
+}
+
+func TestCheckNamesAsksTheFileSystem(t *testing.T) {
+	// What the parser can't see: on macOS, é as one character and as e and an
+	// accent are one file; on Windows and macOS, so are names in two cases.
+	var same [][]string
+	switch runtime.GOOS {
+	case "darwin":
+		same = [][]string{{"Backup-002.iso", "backup-002.iso"}, {"Caf\u00e9-002.mov", "Cafe\u0301-002.mov"}}
+	case "windows":
+		same = [][]string{{"Backup-002.iso", "backup-002.iso"}}
+	default:
+		t.Skip("this platform's usual file systems tell case and normalization apart")
+	}
+	for _, names := range same {
+		if err := CheckNames(t.TempDir(), names); err == nil || !strings.Contains(err.Error(), "are one file") {
+			t.Errorf("%+q: err = %v", names, err)
+		}
+	}
+}
